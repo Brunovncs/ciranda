@@ -30,14 +30,26 @@ impl FrameClock {
 
     /// Sleeps until the next frame is due.
     pub fn wait(&mut self) {
-        let now = Instant::now();
+        let rest = self.advance(Instant::now());
+        if !rest.is_zero() {
+            std::thread::sleep(rest);
+        }
+    }
+
+    /// How long to sleep at `now` for the next frame, moving the clock on past it. Apart from
+    /// `wait` so the arithmetic can be checked without a real clock, whose sleeps a busy machine
+    /// stretches at will.
+    fn advance(&mut self, now: Instant) -> Duration {
         if now < self.next {
-            std::thread::sleep(self.next - now);
+            let rest = self.next - now;
             self.next += self.period;
-        } else if now - self.next > self.period {
-            self.next = now + self.period;
+            rest
         } else {
+            if now - self.next > self.period {
+                self.next = now;
+            }
             self.next += self.period;
+            Duration::ZERO
         }
     }
 }
@@ -75,21 +87,26 @@ mod tests {
 
     #[test]
     fn the_clock_keeps_its_rate_whatever_the_work_takes() {
+        let ms = Duration::from_millis;
         let mut clock = FrameClock::new(100);
-        let start = Instant::now();
+        let start = clock.next - clock.period;
+        let mut now = start;
         for i in 0..20 {
-            // Uneven work, all of it shorter than a frame.
-            std::thread::sleep(Duration::from_millis([1, 6, 3][i % 3]));
-            clock.wait();
+            // Uneven work, all of it shorter than a frame; the sleep makes up the rest exactly.
+            now += ms([1, 6, 3][i % 3]);
+            now += clock.advance(now);
         }
-        let took = start.elapsed();
-        assert!(took >= Duration::from_millis(200) && took < Duration::from_millis(320), "{took:?}");
-        // Far behind, it starts again from now instead of rushing.
-        std::thread::sleep(Duration::from_millis(50));
-        clock.wait();
-        let t = Instant::now();
-        clock.wait();
-        assert!(t.elapsed() >= Duration::from_millis(5), "{:?}", t.elapsed());
+        assert_eq!(now - start, ms(200));
+
+        // A sleep that ran 4 ms long: the next frame still comes on time, 6 ms later.
+        now += ms(4);
+        assert_eq!(clock.advance(now), ms(6));
+        now += ms(6);
+
+        // Far behind, it starts again from now instead of rushing out the frames it missed.
+        now += ms(50);
+        assert_eq!(clock.advance(now), Duration::ZERO);
+        assert_eq!(clock.advance(now), ms(10));
     }
 
     #[test]
