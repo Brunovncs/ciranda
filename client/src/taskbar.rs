@@ -255,8 +255,6 @@ mod platform {
 
     pub fn hook_taskbar(_: isize, _: async_channel::Sender<Event>) {}
 
-    pub fn set_app_icon(_: Option<isize>, _: f32, _: Option<&Tray>, _: Option<String>) {}
-
     pub fn set_thumbs(_: isize, _: Option<Thumbs>) -> bool {
         true
     }
