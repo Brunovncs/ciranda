@@ -27,7 +27,7 @@ function hashFile(path) {
 
 export class MusicLibrary {
   #db;
-  #chat;
+  #files;
   #ytdlp;
   #fetching = new Map();
   #thumbs = new Map();
@@ -37,13 +37,13 @@ export class MusicLibrary {
   /**
    * @param {object} deps
    * @param {import('node:sqlite').DatabaseSync} deps.db
-   * @param {import('../chat.js').Chat} deps.chat
+   * @param {import('../file-store.js').FileStore} deps.files
    * @param {import('./ytdlp.js').YtDlp} deps.ytdlp
    * @param {boolean} [deps.thumbnails]    false: no pictures are fetched (tests, with no internet)
    */
-  constructor({ db, chat, ytdlp, thumbnails = true }) {
+  constructor({ db, files, ytdlp, thumbnails = true }) {
     this.#db = db;
-    this.#chat = chat;
+    this.#files = files;
     this.#ytdlp = ytdlp;
     this.#pictures = thumbnails;
     this.#q = {
@@ -71,8 +71,7 @@ export class MusicLibrary {
     if (!id) return Promise.reject(new MusicError('bad_input', 'not a source'));
 
     const row = this.#q.get.get(source);
-    const file = row ? this.#chat.fileInfo(row.file_hash) : null;
-    if (row && file) {
+    if (row && this.#files.exists(row.file_hash)) {
       this.#q.touch.run(Date.now(), source);
       return Promise.resolve({
         hash: row.file_hash, durationMs: row.duration_ms, title: row.title, artist: row.artist, thumbHash: row.thumb_hash,
@@ -90,7 +89,7 @@ export class MusicLibrary {
     const got = await this.#ytdlp.fetchAudio(id);
     try {
       const hash = await hashFile(got.path);
-      const kept = this.#chat.adopt(got.path, { hash, bytes: got.bytes, contentType: 'audio/mp4' });
+      const kept = this.#files.adopt(got.path, { hash, bytes: got.bytes, contentType: 'audio/mp4' });
       if (!kept.ok) throw new MusicError('failed', 'could not keep the file');
       const thumbHash = await this.thumbnail(id);
       this.#q.put.run(source, hash, got.title, got.artist, got.durationMs, thumbHash, Date.now());
@@ -102,16 +101,16 @@ export class MusicLibrary {
 
   /** Whether a file is still here to be played. */
   has(hash) {
-    return Boolean(hash && this.#chat.fileInfo(hash));
+    return this.#files.exists(hash);
   }
 
   /** A queue takes hold of a file while a track in it points there. */
   hold(hash) {
-    if (hash) this.#chat.retain(hash);
+    if (hash) this.#files.retain(hash);
   }
 
   drop(hash) {
-    if (hash) this.#chat.release(hash);
+    if (hash) this.#files.release(hash);
   }
 
   // ----------------------------------------------------------------------------------------------------- pictures
@@ -125,13 +124,13 @@ export class MusicLibrary {
   async thumbnail(videoId) {
     if (!this.#pictures) return null;
     const known = this.#thumbs.get(videoId);
-    if (known && this.#chat.fileInfo(known)) return known;
+    if (known && this.#files.exists(known)) return known;
     try {
       const page = await fetchFixed(`https://i.ytimg.com/vi/${videoId}/mqdefault.jpg`, {
         accept: 'image/*', maxBytes: THUMB_BYTES,
       });
       if (page.status !== 200 || page.truncated || !sniffImage(page.body)) return null;
-      const stored = this.#chat.store(page.body, sniffImage(page.body));
+      const stored = this.#files.store(page.body, sniffImage(page.body));
       if (!stored.ok) return null;
       this.#thumbs.set(videoId, stored.upload.hash);
       return stored.upload.hash;

@@ -24,12 +24,12 @@
 // impose (Cloudflare's is 100 MB).
 //
 // The file is hashed as it arrives, so finishing is a rename into the
-// content-addressed store (Chat.adopt) rather than a second read of 2 GB --
+// content-addressed store (FileStore.adopt) rather than a second read of 2 GB --
 // through the same checks as any other upload: the type allowlist, the quota,
 // and a hash already kept as a private conversation's. Room for the whole
 // file, quota and disk, is held from the moment the session opens.
 //
-// Sessions live in memory: a restart forgets them, and Chat clears the
+// Sessions live in memory: a restart forgets them, and FileStore clears the
 // directory they write to when it starts. Private conversations do not use
 // them: their files are sealed whole on the client, and come in one request.
 
@@ -37,7 +37,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { open, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { mediaTypeOf } from './chat.js';
+import { mediaTypeOf } from './file-store.js';
 
 export const CHUNK_BYTES = 8 * 1024 * 1024;
 /** A session nothing has been sent to for this long is abandoned. */
@@ -50,7 +50,7 @@ export const PER_USER = 3;
 
 /**
  * The whole of one chunk, or why not. The source is never destroyed, as in
- * Chat.receive: whoever passed it still has an answer to give on the same
+ * FileStore.receive: whoever passed it still has an answer to give on the same
  * connection. A chunk over `max` is refused the moment it gets there.
  */
 function readChunk(source, max) {
@@ -89,7 +89,7 @@ function readChunk(source, max) {
 }
 
 export class UploadSessions {
-  #chat;
+  #files;
   #chunkBytes;
   #idleMs;
   #now;
@@ -97,10 +97,10 @@ export class UploadSessions {
   #sessions = new Map();
 
   /**
-   * @param {import('./chat.js').Chat} chat
+   * @param {import('./file-store.js').FileStore} files
    */
-  constructor(chat, { chunkBytes = CHUNK_BYTES, idleMs = IDLE_MS, now = Date.now } = {}) {
-    this.#chat = chat;
+  constructor(files, { chunkBytes = CHUNK_BYTES, idleMs = IDLE_MS, now = Date.now } = {}) {
+    this.#files = files;
     this.#chunkBytes = chunkBytes;
     this.#idleMs = idleMs;
     this.#now = now;
@@ -114,7 +114,7 @@ export class UploadSessions {
 
   async open({ userId, size, contentType }) {
     if (!Number.isSafeInteger(size) || size <= 0) return { ok: false, error: 'empty_file' };
-    if (size > this.#chat.maxFileBytes) return { ok: false, error: 'file_too_large' };
+    if (size > this.#files.maxFileBytes) return { ok: false, error: 'file_too_large' };
     const type = String(contentType ?? '').split(';')[0].trim().toLowerCase();
     if (!mediaTypeOf(type)) return { ok: false, error: 'type_not_allowed' };
     const mine = [...this.#sessions.values()].filter((s) => s.userId === userId);
@@ -127,13 +127,13 @@ export class UploadSessions {
      * server was full. A few small files at once still fit.
      */
     const held = mine.reduce((sum, s) => sum + s.size, 0);
-    if (held + size > this.#chat.maxFileBytes) return { ok: false, error: 'too_many_uploads' };
+    if (held + size > this.#files.maxFileBytes) return { ok: false, error: 'too_many_uploads' };
     // Room for all of it, on top of every other upload still arriving.
-    const room = this.#chat.reserve(size);
+    const room = this.#files.reserve(size);
     if (!room.ok) return room;
 
     const id = randomBytes(16).toString('hex');
-    const path = join(this.#chat.incomingDir, `session-${id}`);
+    const path = join(this.#files.incomingDir, `session-${id}`);
     let handle;
     try {
       handle = await open(path, 'w');
@@ -207,7 +207,7 @@ export class UploadSessions {
     this.#sessions.delete(id);
     try {
       await session.handle.close();
-      return this.#chat.adopt(session.path, {
+      return this.#files.adopt(session.path, {
         hash: session.hash.digest('hex'),
         bytes: session.size,
         contentType: session.contentType,

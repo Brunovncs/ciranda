@@ -7,78 +7,21 @@
 
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import http from 'node:http';
-import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { dirname, resolve } from 'node:path';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 
-const here = dirname(fileURLToPath(import.meta.url));
+import { listReply, startServer } from './helpers/harness.js';
 
-// Each run gets its own database. Without this the suite would inherit the
-// deployment default (/var/lib/harmony) and leak state between runs.
-const dataDir = mkdtempSync(resolve(tmpdir(), 'harmony-test-'));
-const serverEntry = resolve(here, '..', 'src', 'index.js');
-
-const FAKE_MTX_PORT = 19997;
-const HARMONY_PORT = 18080;
-const BASE = `http://127.0.0.1:${HARMONY_PORT}`;
-
+let harmony;
 /** Paths the stub MediaMTX currently reports. Mutated by the tests. */
 let livePaths = [];
-let fakeMtx;
-let child;
-
-function startFakeMediaMtx() {
-  return new Promise((done) => {
-    fakeMtx = http.createServer((req, res) => {
-      if (req.url.startsWith('/v3/paths/list')) {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ itemCount: livePaths.length, pageCount: 1, items: livePaths }));
-        return;
-      }
-      res.writeHead(404).end();
-    });
-    fakeMtx.listen(FAKE_MTX_PORT, '127.0.0.1', done);
-  });
-}
-
-function startHarmony() {
-  return new Promise((done, fail) => {
-    child = spawn(process.execPath, [serverEntry], {
-      env: {
-        ...process.env,
-        HARMONY_PORT: String(HARMONY_PORT),
-        HARMONY_DATA_DIR: dataDir,
-        HARMONY_HOST: '127.0.0.1',
-        HARMONY_MEDIAMTX_API: `http://127.0.0.1:${FAKE_MTX_PORT}`,
-        HARMONY_POLL_INTERVAL_MS: '100',
-        HARMONY_SIGNALING_URL: 'http://media.test:8889',
-        HARMONY_CLAIM_TTL_MS: '2000',
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-
-    const timer = setTimeout(() => fail(new Error('server did not start')), 10_000);
-    child.stdout.on('data', (buf) => {
-      if (buf.toString().includes('control server on')) {
-        clearTimeout(timer);
-        done();
-      }
-    });
-    child.stderr.on('data', (buf) => process.stderr.write(`[server] ${buf}`));
-  });
-}
 
 const post = (path, body, headers = {}) =>
-  fetch(`${BASE}${path}`, {
+  fetch(`${harmony.base}${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify(body),
   });
 
-const get = (path) => fetch(`${BASE}${path}`);
+const get = (path) => fetch(`${harmony.base}${path}`);
 
 /** Let the poller observe whatever we just wrote to `livePaths`. */
 const settle = () => new Promise((r) => setTimeout(r, 350));
@@ -96,19 +39,15 @@ function goOffline(name) {
 
 describe('username reservation', () => {
   before(async () => {
-    await startFakeMediaMtx();
-    await startHarmony();
+    harmony = await startServer({
+      env: { HARMONY_POLL_INTERVAL_MS: '100', HARMONY_CLAIM_TTL_MS: '2000' },
+      mediamtx: (req, res) => req.url.startsWith('/v3/paths/list') && listReply(res, livePaths),
+    });
     await settle();
   });
 
-  // Must await the exit before removing the directory: on Windows the still-
-  // running server holds harmony.db open and rmSync fails with EPERM.
   after(async () => {
-    if (child && child.exitCode === null) {
-      await new Promise((done) => { child.once('exit', done); child.kill(); });
-    }
-    fakeMtx?.close();
-    rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await harmony?.stop();
   });
 
   it('reports healthy once MediaMTX answers', async () => {

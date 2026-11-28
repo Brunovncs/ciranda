@@ -9,107 +9,27 @@
 
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import http from 'node:http';
-import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { dirname, join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 
-const here = dirname(fileURLToPath(import.meta.url));
-const serverEntry = resolve(here, '..', 'src', 'index.js');
+import { startServer } from './helpers/harness.js';
 
-// Unique across the suite: node --test runs these files in PARALLEL.
-const FAKE_MTX_PORT = 20015;
-const HARMONY_PORT = 18099;
-const BARE_PORT = 18100;
 const TOKEN = 'ops-token-for-the-tests-0123456789';
 
-let fakeMtx;
-let child;
-let dataDir;
+let harmony;
 let ownerKey;
 let ownerToken;
 let ownerId;
 
-function startFakeMediaMtx() {
-  return new Promise((done) => {
-    fakeMtx = http.createServer((_req, res) => {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ itemCount: 0, pageCount: 0, items: [] }));
-    });
-    fakeMtx.listen(FAKE_MTX_PORT, '127.0.0.1', done);
-  });
-}
-
-function startHarmony({ port, dir, env = {} }) {
-  return new Promise((done, fail) => {
-    const proc = spawn(process.execPath, [serverEntry], {
-      env: {
-        ...process.env,
-        HARMONY_OPS_TOKEN: '',
-        HARMONY_BUILD: '',
-        HARMONY_PORT: String(port),
-        HARMONY_HOST: '127.0.0.1',
-        HARMONY_DATA_DIR: dir,
-        HARMONY_MEDIAMTX_API: `http://127.0.0.1:${FAKE_MTX_PORT}`,
-        HARMONY_POLL_INTERVAL_MS: '500',
-        HARMONY_SIGNALING_URL: 'http://media.test:8889',
-        ...env,
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    const timer = setTimeout(() => fail(new Error('server did not start')), 10_000);
-    let out = '';
-    proc.stdout.on('data', (buf) => {
-      out += buf.toString();
-      if (out.includes('control server on')) {
-        clearTimeout(timer);
-        done({ proc, log: () => out });
-      }
-    });
-    proc.stderr.on('data', (b) => {
-      out += b.toString();
-      process.stderr.write(`[server] ${b}`);
-    });
-  });
-}
-
-function stop(proc) {
-  return new Promise((done) => {
-    if (!proc || proc.exitCode !== null) return done();
-    proc.once('exit', () => done());
-    proc.kill('SIGTERM');
-    setTimeout(() => { proc.kill('SIGKILL'); done(); }, 4000).unref();
-  });
-}
-
-const request = async (port, path, { method = 'GET', body, headers = {} } = {}) => {
-  const res = await fetch(`http://127.0.0.1:${port}${path}`, {
-    method,
-    headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...headers },
-    ...(body ? { body: JSON.stringify(body) } : {}),
-  });
-  const text = await res.text();
-  let json = null;
-  try { json = JSON.parse(text); } catch { /* not JSON */ }
-  return { status: res.status, body: json, text, headers: res.headers };
-};
-
 /** The panel's call: the right token, straight from this machine. */
-const ops = (path, opts = {}) => request(HARMONY_PORT, `/ops${path}`, {
+const ops = (path, opts = {}) => harmony.api(`/ops${path}`, {
   ...opts, headers: { Authorization: `Bearer ${TOKEN}`, ...opts.headers },
 });
 
 /** A member's call. `password` is the SHARED door key, not an account's. */
-const api = (path, { token, password, ...opts } = {}) => request(HARMONY_PORT, path, {
-  ...opts,
-  headers: {
-    ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    ...(password ? { 'x-harmony-password': password } : {}),
-  },
-});
+const api = (path, options) => harmony.api(path, options);
 
 const register = async (nickname, password = 'hunter22', extra = {}) => {
   const res = await api('/api/accounts/register', { method: 'POST', body: { nickname, password, ...extra } });
@@ -123,16 +43,9 @@ const login = (nickname, password = 'hunter22', extra = {}) => api('/api/account
 
 /** A signed-in socket, and the code it is eventually closed with. */
 async function connect(token) {
-  const ws = new WebSocket(`ws://127.0.0.1:${HARMONY_PORT}/ws`);
-  const closed = new Promise((done) => ws.addEventListener('close', (e) => done(e.code), { once: true }));
-  const hello = new Promise((done) => ws.addEventListener('message', (e) => {
-    const msg = JSON.parse(e.data);
-    if (msg.rid === 'hello') done(msg);
-  }));
-  await new Promise((done) => ws.addEventListener('open', done, { once: true }));
-  ws.send(JSON.stringify({ type: 'hello', token, rid: 'hello' }));
-  assert.equal((await hello).type, 'hello-ok');
-  return { closed, close: () => ws.close() };
+  const client = harmony.connect(token);
+  assert.equal((await client.hello()).type, 'hello-ok');
+  return { closed: client.closed.then((e) => e.code), close: () => client.close() };
 }
 
 const waitFor = async (check) => {
@@ -144,11 +57,9 @@ const waitFor = async (check) => {
 };
 
 before(async () => {
-  dataDir = mkdtempSync(resolve(tmpdir(), 'harmony-ops-'));
-  await startFakeMediaMtx();
-  ({ proc: child } = await startHarmony({
-    port: HARMONY_PORT, dir: dataDir, env: { HARMONY_OPS_TOKEN: TOKEN, HARMONY_BUILD: 'abc1234' },
-  }));
+  harmony = await startServer({
+    prefix: 'harmony-ops-', env: { HARMONY_OPS_TOKEN: TOKEN, HARMONY_BUILD: 'abc1234' },
+  });
 
   const key = await ops('/owner-key');
   assert.equal(key.status, 200);
@@ -159,35 +70,31 @@ before(async () => {
 });
 
 after(async () => {
-  await stop(child);
-  await new Promise((done) => fakeMtx.close(done));
-  rmSync(dataDir, { recursive: true, force: true });
+  await harmony?.stop();
 });
 
 describe('the gate', () => {
   it('is not there at all without a token, or with a short one', async () => {
     for (const token of ['', 'too-short']) {
-      const dir = mkdtempSync(resolve(tmpdir(), 'harmony-ops-bare-'));
-      const { proc, log } = await startHarmony({ port: BARE_PORT, dir, env: { HARMONY_OPS_TOKEN: token } });
+      const bare = await startServer({ prefix: 'harmony-ops-bare-', env: { HARMONY_OPS_TOKEN: token } });
       try {
         for (const offered of [token || 'anything', TOKEN]) {
-          const res = await request(BARE_PORT, '/ops/status', { headers: { Authorization: `Bearer ${offered}` } });
+          const res = await bare.api('/ops/status', { headers: { Authorization: `Bearer ${offered}` } });
           assert.equal(res.status, 404);
         }
-        assert.equal(log().includes('shorter than 24'), token !== '');
+        assert.equal(bare.log.includes('shorter than 24'), token !== '');
       } finally {
-        await stop(proc);
-        rmSync(dir, { recursive: true, force: true });
+        await bare.stop();
       }
     }
   });
 
   it('answers a refusal exactly as it answers a path that does not exist', async () => {
-    const unknown = await request(HARMONY_PORT, '/ops/no-such-thing');
+    const unknown = await harmony.api('/ops/no-such-thing');
     const refusals = [
-      await request(HARMONY_PORT, '/ops/status'),
-      await request(HARMONY_PORT, '/ops/status', { headers: { Authorization: 'Bearer wrong-token-wrong-token-wrong' } }),
-      await request(HARMONY_PORT, '/ops/status', { headers: { Authorization: TOKEN } }),
+      await harmony.api('/ops/status'),
+      await harmony.api('/ops/status', { headers: { Authorization: 'Bearer wrong-token-wrong-token-wrong' } }),
+      await harmony.api('/ops/status', { headers: { Authorization: TOKEN } }),
       await ops('/status', { headers: { 'X-Forwarded-For': '127.0.0.1' } }),
       await ops('/status', { headers: { Forwarded: 'for=127.0.0.1' } }),
     ];
@@ -354,7 +261,7 @@ describe('the server', () => {
   });
 
   it('streams a backup and keeps no copy', async () => {
-    const res = await fetch(`http://127.0.0.1:${HARMONY_PORT}/ops/backup`, { headers: { Authorization: `Bearer ${TOKEN}` } });
+    const res = await fetch(`${harmony.base}/ops/backup`, { headers: { Authorization: `Bearer ${TOKEN}` } });
     assert.equal(res.status, 200);
     assert.equal(res.headers.get('content-type'), 'application/octet-stream');
     const bytes = Buffer.from(await res.arrayBuffer());
@@ -372,7 +279,7 @@ describe('the server', () => {
       opened.close();
       rmSync(scratch, { recursive: true, force: true });
     }
-    await waitFor(() => !readdirSync(dataDir).some((n) => n.startsWith('.ops-backup-')));
+    await waitFor(() => !readdirSync(harmony.dataDir).some((n) => n.startsWith('.ops-backup-')));
   });
 });
 

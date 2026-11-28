@@ -5,29 +5,13 @@
 
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import http from 'node:http';
-import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { dirname, resolve } from 'node:path';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { listReply, startServer } from './helpers/harness.js';
 
 import { LoginLimiter, secretsMatch } from '../src/auth.js';
 
-const here = dirname(fileURLToPath(import.meta.url));
-
-// Each run gets its own database. Without this the suite would inherit the
-// deployment default (/var/lib/harmony) and leak state between runs.
-const dataDir = mkdtempSync(resolve(tmpdir(), 'harmony-test-'));
-const serverEntry = resolve(here, '..', 'src', 'index.js');
-
-const FAKE_MTX_PORT = 19998;
-const HARMONY_PORT = 18081;
-const BASE = `http://127.0.0.1:${HARMONY_PORT}`;
 const PASSWORD = 'correct horse battery staple';
 
-let fakeMtx;
-let child;
+let harmony;
 let livePaths = [];
 
 // ---------------------------------------------------------------------------
@@ -151,53 +135,10 @@ describe('constant-time secret comparison', () => {
 // The same thing over HTTP, against a real server process.
 // ---------------------------------------------------------------------------
 
-function startFakeMediaMtx() {
-  return new Promise((done) => {
-    fakeMtx = http.createServer((req, res) => {
-      if (req.url.startsWith('/v3/paths/list')) {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ itemCount: livePaths.length, pageCount: 1, items: livePaths }));
-        return;
-      }
-      res.writeHead(404).end();
-    });
-    fakeMtx.listen(FAKE_MTX_PORT, '127.0.0.1', done);
-  });
-}
-
-function startHarmony() {
-  return new Promise((done, fail) => {
-    child = spawn(process.execPath, [serverEntry], {
-      env: {
-        ...process.env,
-        HARMONY_PORT: String(HARMONY_PORT),
-        HARMONY_DATA_DIR: dataDir,
-        HARMONY_HOST: '127.0.0.1',
-        HARMONY_MEDIAMTX_API: `http://127.0.0.1:${FAKE_MTX_PORT}`,
-        HARMONY_POLL_INTERVAL_MS: '100',
-        HARMONY_SIGNALING_URL: 'http://media.test:8889',
-        HARMONY_PASSWORD: PASSWORD,
-        // One rung, kept short, so the HTTP tests do not wait five minutes.
-        HARMONY_LOCKOUT_MINUTES: '1',
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-
-    const timer = setTimeout(() => fail(new Error('server did not start')), 10_000);
-    child.stdout.on('data', (buf) => {
-      if (buf.toString().includes('control server on')) {
-        clearTimeout(timer);
-        done();
-      }
-    });
-    child.stderr.on('data', (buf) => process.stderr.write(`[server] ${buf}`));
-  });
-}
-
 const withPassword = (password) => (password ? { 'X-Harmony-Password': password } : {});
-const get = (path, password) => fetch(`${BASE}${path}`, { headers: withPassword(password) });
+const get = (path, password) => fetch(`${harmony.base}${path}`, { headers: withPassword(password) });
 const post = (path, body, password) =>
-  fetch(`${BASE}${path}`, {
+  fetch(`${harmony.base}${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...withPassword(password) },
     body: JSON.stringify(body),
@@ -205,19 +146,20 @@ const post = (path, body, password) =>
 
 describe('password-protected server', () => {
   before(async () => {
-    await startFakeMediaMtx();
-    await startHarmony();
+    harmony = await startServer({
+      env: {
+        HARMONY_POLL_INTERVAL_MS: '100',
+        HARMONY_PASSWORD: PASSWORD,
+        // One rung, kept short, so the HTTP tests do not wait five minutes.
+        HARMONY_LOCKOUT_MINUTES: '1',
+      },
+      mediamtx: (req, res) => req.url.startsWith('/v3/paths/list') && listReply(res, livePaths),
+    });
     await new Promise((r) => setTimeout(r, 350));
   });
 
-  // Must await the exit before removing the directory: on Windows the still-
-  // running server holds harmony.db open and rmSync fails with EPERM.
   after(async () => {
-    if (child && child.exitCode === null) {
-      await new Promise((done) => { child.once('exit', done); child.kill(); });
-    }
-    fakeMtx?.close();
-    rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await harmony?.stop();
   });
 
   it('answers /api/health without a password, so the client can ask whether it needs one', async () => {

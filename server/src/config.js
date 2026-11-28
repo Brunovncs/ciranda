@@ -150,7 +150,7 @@ export const config = {
 
   // Free disk that uploads may never take, whatever the quota above says:
   // the quota is a guess at what the disk can spare, this is what it must
-  // keep. 512 MB by default; see DISK_RESERVE_BYTES in chat.js.
+  // keep. 512 MB by default; see DISK_RESERVE_BYTES in file-store.js.
   diskReserveBytes: num(process.env.HARMONY_DISK_RESERVE_BYTES, 512 * 1024 * 1024),
 
   // A session nobody has used in this long is dropped. Long enough that the

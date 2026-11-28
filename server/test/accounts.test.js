@@ -5,107 +5,19 @@
 
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import http from 'node:http';
-import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { dirname, resolve } from 'node:path';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { startServer } from './helpers/harness.js';
 
-const here = dirname(fileURLToPath(import.meta.url));
-const serverEntry = resolve(here, '..', 'src', 'index.js');
-
-// Unique across the suite: node --test runs these files in PARALLEL, so a
-// port shared with auth.test.js means whichever boots second never binds.
-const FAKE_MTX_PORT = 19999;
-const HARMONY_PORT = 18082;
-const BASE = `http://127.0.0.1:${HARMONY_PORT}`;
-
-let livePaths = [];
-let fakeMtx;
-let child;
-let dataDir;
-let ownerKey = null;
-
-function startFakeMediaMtx() {
-  return new Promise((done) => {
-    fakeMtx = http.createServer((req, res) => {
-      if (req.url.startsWith('/v3/paths/list')) {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ itemCount: livePaths.length, pageCount: 1, items: livePaths }));
-        return;
-      }
-      res.writeHead(404).end();
-    });
-    fakeMtx.listen(FAKE_MTX_PORT, '127.0.0.1', done);
-  });
-}
-
-/** Boot the server against `dataDir`, capturing the owner key it prints. */
-function startHarmony() {
-  return new Promise((done, fail) => {
-    child = spawn(process.execPath, [serverEntry], {
-      env: {
-        ...process.env,
-        HARMONY_PORT: String(HARMONY_PORT),
-        HARMONY_HOST: '127.0.0.1',
-        HARMONY_DATA_DIR: dataDir,
-        HARMONY_MEDIAMTX_API: `http://127.0.0.1:${FAKE_MTX_PORT}`,
-        HARMONY_POLL_INTERVAL_MS: '100',
-        HARMONY_SIGNALING_URL: 'http://media.test:8889',
-        HARMONY_CLAIM_TTL_MS: '2000',
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-
-    const timer = setTimeout(() => fail(new Error('server did not start')), 10_000);
-    let out = '';
-    child.stdout.on('data', (buf) => {
-      out += buf.toString();
-      const match = /^\s*│\s+([A-Za-z0-9_-]{20,})\s+│$/m.exec(out);
-      if (match) ownerKey = match[1];
-      if (out.includes('control server on')) {
-        clearTimeout(timer);
-        done();
-      }
-    });
-    child.stderr.on('data', (b) => process.stderr.write(`[server] ${b}`));
-  });
-}
-
-function stopHarmony() {
-  return new Promise((done) => {
-    if (!child || child.exitCode !== null) return done();
-    child.once('exit', () => done());
-    child.kill('SIGTERM');
-    setTimeout(() => { child.kill('SIGKILL'); done(); }, 4000).unref();
-  });
-}
-
-const api = async (path, { method = 'GET', body, token } = {}) => {
-  const res = await fetch(`${BASE}${path}`, {
-    method,
-    headers: {
-      ...(body ? { 'Content-Type': 'application/json' } : {}),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    ...(body ? { body: JSON.stringify(body) } : {}),
-  });
-  let json = null;
-  try { json = await res.json(); } catch { /* 204 */ }
-  return { status: res.status, body: json };
-};
+let harmony;
+const api = (path, options) => harmony.api(path, options);
 
 before(async () => {
-  dataDir = mkdtempSync(resolve(tmpdir(), 'harmony-test-'));
-  await startFakeMediaMtx();
-  await startHarmony();
+  harmony = await startServer({
+    env: { HARMONY_POLL_INTERVAL_MS: '100', HARMONY_CLAIM_TTL_MS: '2000' },
+  });
 });
 
 after(async () => {
-  await stopHarmony();
-  await new Promise((done) => fakeMtx.close(done));
-  rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  await harmony?.stop();
 });
 
 describe('registration', () => {
@@ -239,7 +151,7 @@ describe('sessions', () => {
 
 describe('the owner bootstrap', () => {
   it('printed a key at first start', () => {
-    assert.ok(ownerKey, 'the server must print an owner key on an empty database');
+    assert.ok(harmony.ownerKey, 'the server must print an owner key on an empty database');
   });
 
   it('refuses a wrong key', async () => {
@@ -256,7 +168,7 @@ describe('the owner bootstrap', () => {
   it('grants owner to the first account presenting it', async () => {
     const res = await api('/api/accounts/register', {
       method: 'POST',
-      body: { nickname: 'pedro', password: 'hunter22', ownerKey },
+      body: { nickname: 'pedro', password: 'hunter22', ownerKey: harmony.ownerKey },
     });
     assert.equal(res.status, 201);
     assert.equal(res.body.ownerClaimed, true);
@@ -266,7 +178,7 @@ describe('the owner bootstrap', () => {
   it('works once and only once', async () => {
     const res = await api('/api/accounts/register', {
       method: 'POST',
-      body: { nickname: 'latecomer', password: 'hunter22', ownerKey },
+      body: { nickname: 'latecomer', password: 'hunter22', ownerKey: harmony.ownerKey },
     });
     assert.equal(res.body.ownerClaimed, false, 'the key must be consumed');
     assert.equal(res.body.user.role, 'member');
@@ -485,8 +397,7 @@ describe('/api/session is not an impersonation hole', () => {
 
 describe('persistence', () => {
   it('keeps accounts and roles across a restart', async () => {
-    await stopHarmony();
-    await startHarmony();
+    await harmony.restart();
 
     const login = await api('/api/accounts/login', {
       method: 'POST', body: { nickname: 'pedro', password: 'hunter22' },

@@ -19,6 +19,7 @@
 // learn which conversations there are.
 
 import { MAX_VERSIONS } from './chat.js';
+import { transaction } from './db.js';
 
 /** Messages per page, as channels page them. */
 const PAGE_SIZE = 50;
@@ -190,17 +191,6 @@ export class DirectMessages {
     };
   }
 
-  #transaction(fn) {
-    this.#db.exec('BEGIN');
-    try {
-      const out = fn();
-      this.#db.exec('COMMIT');
-      return out;
-    } catch (err) {
-      this.#db.exec('ROLLBACK');
-      throw err;
-    }
-  }
 
   // ------------------------------------------------------------------- keys
 
@@ -364,7 +354,7 @@ export class DirectMessages {
     const keys = this.checkKeys(conversation, userId, senderKey, recipientKey);
     if (!keys.ok) return keys;
 
-    return this.#transaction(() => {
+    return transaction(this.#db, () => {
       const now = Date.now();
       const info = this.#q.insertMessage.run(
         conversation.id, userId, 'text', Number(senderKey), Number(recipientKey), sealed, null,
@@ -383,7 +373,7 @@ export class DirectMessages {
    */
   record(conversationId, userId, meta) {
     const now = Date.now();
-    return this.#transaction(() => {
+    return transaction(this.#db, () => {
       const info = this.#q.insertMessage.run(
         conversationId, userId, 'call', null, null, null, JSON.stringify(meta), null, now,
       );
@@ -405,7 +395,7 @@ export class DirectMessages {
     if (!isSealedText(sealed)) return { ok: false, error: 'bad_message' };
     const keys = this.checkKeys(conversation, message.user_id, senderKey, recipientKey);
     if (!keys.ok) return keys;
-    return this.#transaction(() => {
+    return transaction(this.#db, () => {
       // The words being replaced, kept as sealed as they came: still only the two can read them.
       this.#q.keepVersion.run(
         message.id, message.sender_key, message.recipient_key, message.sealed,
@@ -432,7 +422,7 @@ export class DirectMessages {
    * in the same transaction, for the same reason a channel message's does.
    */
   remove(message) {
-    return this.#transaction(() => {
+    return transaction(this.#db, () => {
       this.#q.deleteMessage.run(message.id);
       if (message.attachment_hash) this.#q.dropRef.run(message.attachment_hash);
       return { ok: true };
@@ -473,7 +463,7 @@ export class DirectMessages {
    * Returns the new mark.
    */
   clear(conversation, userId) {
-    return this.#transaction(() => {
+    return transaction(this.#db, () => {
       const max = this.#q.maxId.get(conversation.id)?.id ?? 0;
       this.#q.clear.run(conversation.id, userId, max, max);
       const marks = DirectMessages.members(conversation).map((id) => this.clearedId(conversation.id, id));

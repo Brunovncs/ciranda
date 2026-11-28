@@ -23,7 +23,7 @@ import { YtDlp, MusicError } from '../src/music/ytdlp.js';
 import { MusicLibrary } from '../src/music/library.js';
 import { Spotify, entityOf, tracksOfEntity } from '../src/music/spotify.js';
 import { fetchFixed, sniffImage } from '../src/music/fetch.js';
-import { Chat } from '../src/chat.js';
+import { FileStore } from '../src/file-store.js';
 import { ensureDataDir, openDatabase } from '../src/db.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -592,8 +592,8 @@ describe('YtDlp and MusicLibrary (against a fake yt-dlp)', () => {
   const ytdlp = new YtDlp({ bin: FAKE, tmpDir: join(dir, 'tmp'), maxSeconds: 900 });
   const dataDir = ensureDataDir(join(dir, 'data'));
   const db = openDatabase({ dataDir });
-  const chat = new Chat(db, { dataDir, maxDiskBytes: 64 * 1024 * 1024 });
-  const library = new MusicLibrary({ db, chat, ytdlp, thumbnails: false });
+  const files = new FileStore(db, { dataDir, maxDiskBytes: 64 * 1024 * 1024 });
+  const library = new MusicLibrary({ db, files, ytdlp, thumbnails: false });
   const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
 
   it('reports its version, and that it can be told where a JavaScript runtime is', async () => {
@@ -655,8 +655,8 @@ describe('YtDlp and MusicLibrary (against a fake yt-dlp)', () => {
     const [a, b] = await Promise.all([library.ensure('yt:AAAAAAAAAAA'), library.ensure('yt:AAAAAAAAAAA')]);
     assert.equal(a.hash, b.hash);
     assert.equal(calls().filter((c) => c.includes('--print-json')).length, before + 1, 'one download');
-    assert.ok(chat.fileInfo(a.hash));
-    assert.equal(chat.fileInfo(a.hash).content_type, 'audio/mp4');
+    assert.ok(files.fileInfo(a.hash));
+    assert.equal(files.fileInfo(a.hash).content_type, 'audio/mp4');
     const again = await library.ensure('yt:AAAAAAAAAAA');
     assert.equal(again.hash, a.hash);
     assert.equal(calls().filter((c) => c.includes('--print-json')).length, before + 1, 'still one');
@@ -666,12 +666,12 @@ describe('YtDlp and MusicLibrary (against a fake yt-dlp)', () => {
   it('fetches again when the file was swept to make room', async () => {
     const { hash } = await library.ensure('yt:BBBBBBBBBBB');
     // Eviction takes unreferenced files; the way to have it is to take the file away.
-    rmSync(chat.pathFor(hash));
+    rmSync(files.pathFor(hash));
     db.prepare('DELETE FROM uploads WHERE hash = ?').run(hash);
     const before = calls().filter((c) => c.includes('--print-json')).length;
     const fresh = await library.ensure('yt:BBBBBBBBBBB');
     assert.equal(calls().filter((c) => c.includes('--print-json')).length, before + 1);
-    assert.ok(chat.fileInfo(fresh.hash));
+    assert.ok(files.fileInfo(fresh.hash));
   });
 
   it('refuses a source that is not a YouTube id', async () => {

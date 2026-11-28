@@ -7,21 +7,10 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { dirname, resolve } from 'node:path';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import WebSocket from 'ws';
 
 import { parseSignaling, signalingBaseFor } from '../src/config.js';
-
-const here = dirname(fileURLToPath(import.meta.url));
-const serverEntry = resolve(here, '..', 'src', 'index.js');
-
-// Unique across the suite: node --test runs these files in PARALLEL.
-const FAKE_MTX_PORT = 20005;
-const HARMONY_PORT = 18089;
+import { startServer } from './helpers/harness.js';
 
 const LAN = '192.168.1.10:8080';
 const TAILSCALE = '100.101.102.103:8080';
@@ -53,49 +42,7 @@ describe('parsing HARMONY_SIGNALING_URL', () => {
   });
 });
 
-let fakeMtx;
-let child;
-let dataDir;
-let ownerKey = null;
-
-function startFakeMediaMtx() {
-  return new Promise((done) => {
-    fakeMtx = http.createServer((req, res) => {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ itemCount: 0, pageCount: 0, items: [] }));
-    });
-    fakeMtx.listen(FAKE_MTX_PORT, '127.0.0.1', done);
-  });
-}
-
-function startHarmony() {
-  return new Promise((done, fail) => {
-    child = spawn(process.execPath, [serverEntry], {
-      env: {
-        ...process.env,
-        HARMONY_PORT: String(HARMONY_PORT),
-        HARMONY_HOST: '127.0.0.1',
-        HARMONY_DATA_DIR: dataDir,
-        HARMONY_MEDIAMTX_API: `http://127.0.0.1:${FAKE_MTX_PORT}`,
-        HARMONY_POLL_INTERVAL_MS: '100',
-        HARMONY_SIGNALING_URL: 'auto',
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    const timer = setTimeout(() => fail(new Error('server did not start')), 10_000);
-    let out = '';
-    child.stdout.on('data', (b) => {
-      out += b.toString();
-      const match = /^\s*│\s+([A-Za-z0-9_-]{20,})\s+│$/m.exec(out);
-      if (match) ownerKey = match[1];
-      if (out.includes('control server on')) {
-        clearTimeout(timer);
-        done();
-      }
-    });
-    child.stderr.on('data', (b) => process.stderr.write(`[server] ${b}`));
-  });
-}
+let harmony;
 
 /** An HTTP request that claims to have come in through `host`. */
 function request(method, path, host, body, token) {
@@ -104,7 +51,7 @@ function request(method, path, host, body, token) {
     const req = http.request(
       {
         host: '127.0.0.1',
-        port: HARMONY_PORT,
+        port: harmony.port,
         method,
         path,
         headers: {
@@ -126,7 +73,7 @@ function request(method, path, host, body, token) {
 
 /** Opens a socket through `host`, says hello, and sends one request. */
 async function overSocket(host, token, payload) {
-  const ws = new WebSocket(`ws://127.0.0.1:${HARMONY_PORT}/ws`, { headers: { Host: host } });
+  const ws = new WebSocket(harmony.wsUrl, { headers: { Host: host } });
   const replies = new Map();
   ws.on('message', (data) => {
     const msg = JSON.parse(String(data));
@@ -146,21 +93,15 @@ async function overSocket(host, token, payload) {
 
 describe('a server on auto', () => {
   before(async () => {
-    dataDir = mkdtempSync(resolve(tmpdir(), 'harmony-sig-'));
-    await startFakeMediaMtx();
-    await startHarmony();
+    harmony = await startServer({
+      prefix: 'harmony-sig-',
+      env: { HARMONY_POLL_INTERVAL_MS: '100', HARMONY_SIGNALING_URL: 'auto' },
+    });
     await new Promise((r) => setTimeout(r, 300));
   });
 
   after(async () => {
-    await new Promise((done) => {
-      if (!child || child.exitCode !== null) return done();
-      child.once('exit', done);
-      child.kill('SIGTERM');
-      setTimeout(() => { child.kill('SIGKILL'); done(); }, 4000).unref();
-    });
-    await new Promise((done) => fakeMtx.close(done));
-    rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await harmony?.stop();
   });
 
   it('reports a signaling base per address in /api/health', async () => {
@@ -178,7 +119,7 @@ describe('a server on auto', () => {
   });
 
   it('gives each socket channel URLs on its own address', async () => {
-    const reg = await request('POST', '/api/accounts/register', LAN, { nickname: 'dave', password: 'hunter22', ownerKey });
+    const reg = await request('POST', '/api/accounts/register', LAN, { nickname: 'dave', password: 'hunter22', ownerKey: harmony.ownerKey });
     assert.equal(reg.status, 201, JSON.stringify(reg.body));
     const token = reg.body.token;
     const channels = (await request('GET', '/api/channels', LAN, null, token)).body.channels;

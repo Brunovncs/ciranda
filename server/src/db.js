@@ -571,6 +571,21 @@ export const MIGRATIONS = [
       ALTER TABLE users ADD COLUMN name_fx TEXT;
     `);
   },
+
+  /*
+   * v20 -- indexes under the year in review.
+   *
+   * retro.js counts a year of messages and reactions by when they were
+   * written, and neither table had an index on that: every count was a scan
+   * of everything the server ever kept, years it was not asked about
+   * included. The journal's tables got theirs in v19.
+   */
+  (db) => {
+    db.exec(`
+      CREATE INDEX messages_created ON messages(created_at);
+      CREATE INDEX message_reactions_created ON message_reactions(created_at);
+    `);
+  },
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;
@@ -674,6 +689,27 @@ function harmonyReplies(db, version) {
   return version === 11 && !hasColumn(db, 'channels', 'mic_locked') && hasColumn(db, 'messages', 'reply_to');
 }
 
+/**
+ * Run `fn` inside one transaction: committed if it returns, rolled back and
+ * rethrown if it throws. Whatever `fn` returns is returned, early returns
+ * included, so a write that decides half way it has nothing to do still
+ * commits the nothing it did.
+ *
+ * Synchronous only. node:sqlite is synchronous, and an `await` inside would
+ * leave the transaction open for every other request to write into.
+ */
+export function transaction(db, fn) {
+  db.exec('BEGIN');
+  try {
+    const out = fn();
+    db.exec('COMMIT');
+    return out;
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
 /** Run any migrations this database has not seen yet. */
 export function migrate(db) {
   let [{ user_version: current }] = db.prepare('PRAGMA user_version').all();
@@ -693,18 +729,17 @@ export function migrate(db) {
     // Each migration is its own transaction: a failure half way leaves the
     // version untouched, so the next boot retries cleanly rather than starting
     // from a half-applied schema.
-    db.exec('BEGIN');
     try {
-      MIGRATIONS[v](db);
-      // Not a bound parameter: PRAGMA does not accept one. v is a loop index
-      // over a literal array, so there is nothing user-controlled here.
-      db.exec(`PRAGMA user_version = ${v + 1}`);
-      db.exec('COMMIT');
-      console.log(`[db] migrated to schema v${v + 1}`);
+      transaction(db, () => {
+        MIGRATIONS[v](db);
+        // Not a bound parameter: PRAGMA does not accept one. v is a loop index
+        // over a literal array, so there is nothing user-controlled here.
+        db.exec(`PRAGMA user_version = ${v + 1}`);
+      });
     } catch (err) {
-      db.exec('ROLLBACK');
       throw new Error(`migration to v${v + 1} failed: ${err.message}`);
     }
+    console.log(`[db] migrated to schema v${v + 1}`);
   }
 }
 

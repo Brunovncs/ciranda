@@ -11,6 +11,8 @@
 // state, and the one fact that keeps it together: the server's clock when the track was at 0:00.
 
 import { MusicRoom } from './room.js';
+import { EVENTS } from '../types.js';
+import { isHash } from '../file-store.js';
 
 /** How many tracks ahead of the current one are fetched in advance. */
 const PREFETCH = 2;
@@ -85,12 +87,12 @@ export class Music {
   #send(channelId) {
     const entry = this.#rooms.get(channelId);
     if (!entry) return;
-    this.#push(channelId, { type: 'music:state', channelId, state: entry.room.snapshot(), serverNow: this.#now() });
+    this.#push(channelId, { type: EVENTS.musicState, channelId, state: entry.room.snapshot(), serverNow: this.#now() });
   }
 
   #error(channelId, track, reason) {
     this.#push(channelId, {
-      type: 'music:error', channelId, trackId: track.id, title: track.title, reason,
+      type: EVENTS.musicError, channelId, trackId: track.id, title: track.title, reason,
     });
   }
 
@@ -117,7 +119,7 @@ export class Music {
         title: clean(item.title, 200),
         artist: clean(item.artist, 120),
         durationMs: Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds) : null,
-        thumbHash: /^[0-9a-f]{64}$/.test(String(item.thumbHash ?? '')) && this.#library.has(item.thumbHash) ? item.thumbHash : null,
+        thumbHash: isHash(item.thumbHash) && this.#library.has(item.thumbHash) ? item.thumbHash : null,
       });
     }
     if (!good.length) {
@@ -352,7 +354,7 @@ export class Music {
     entry.beat = this.#setTimer(() => {
       entry.beat = null;
       if (this.#rooms.get(channelId) !== entry || entry.room.status !== 'playing') return;
-      this.#push(channelId, { type: 'music:tick', channelId, ...entry.room.clock(), serverNow: this.#now() });
+      this.#push(channelId, { type: EVENTS.musicTick, channelId, ...entry.room.clock(), serverNow: this.#now() });
       this.#beat(entry, channelId);
     }, BEAT_MS);
     entry.beat?.unref?.();

@@ -15,9 +15,11 @@ import { WebSocketServer } from 'ws';
 import { Throttle } from './throttle.js';
 
 import { publicChannel, publicGroup, VOICE_HARD_CAP } from './channels.js';
-import { publicUser } from './accounts.js';
+import { isStaff, publicUser } from './accounts.js';
 import { Calls, publicCall } from './calls.js';
 import { DirectMessages } from './dms.js';
+import { publicClip } from './soundpad.js';
+import { EVENTS } from './types.js';
 
 /** A socket that has not answered a ping in this long is assumed dead. */
 const HEARTBEAT_MS = 15_000;
@@ -111,12 +113,14 @@ export class Realtime {
    * `session` is the token_hash of the session it said hello with, so that
    * ending the session can end the socket too.
    *
-   * @type {Map<import('ws').WebSocket, {user: object, session: string, alive: boolean, host: string, scope: string}>}
+   * @type {Map<import('ws').WebSocket, {user: import('./types.js').SessionUser|null, session: string, alive: boolean, host: string, scope: string}>}
    */
   #clients = new Map();
   /** @type {Map<number, number>} by user id: until when an inbox poll keeps them reachable */
   #polled = new Map();
   #timer = null;
+  /** What each request type is answered by: built once, not per frame. */
+  #handlers;
 
   /**
    * @param {object} deps
@@ -134,6 +138,27 @@ export class Realtime {
    */
   constructor(deps) {
     this.#deps = deps;
+    this.#handlers = Object.freeze({
+      'voice:join': this.#voiceJoin,
+      'voice:leave': this.#voiceLeave,
+      'voice:mute': this.#voiceMute,
+      'voice:publishing': this.#voicePublishing,
+      'voice:refresh': this.#voiceRefresh,
+      'call:start': this.#callStart,
+      'call:answer': this.#callAnswer,
+      'call:hang-up': this.#callHangUp,
+      'call:join': this.#callJoin,
+      'soundpad:play': this.#soundpadPlay,
+      'music:add': this.#musicAdd,
+      'music:control': this.#musicControl,
+      'music:sync': this.#musicSync,
+      'music:clock': this.#musicClock,
+      ink: this.#ink,
+      'presence:activity': this.#presenceActivity,
+      typing: this.#typing,
+      'admin:force-mute': this.#adminForceMute,
+      'admin:move': this.#adminMove,
+    });
 
     // noServer: Express owns the HTTP server, and we only want to take over
     // sockets asking for /ws. Letting ws attach to the server directly would
@@ -261,7 +286,7 @@ export class Realtime {
 
   /** Tell everybody who is on. Sent whenever that set changes. */
   broadcastPresence() {
-    this.broadcast({ type: 'presence', online: this.onlineUserIds() });
+    this.broadcast({ type: EVENTS.presence, online: this.onlineUserIds() });
   }
 
   /** True if this user has the server open somewhere (a second window, say). */
@@ -396,30 +421,6 @@ export class Realtime {
     return undefined;
   }
 
-  get #handlers() {
-    return {
-      'voice:join': this.#voiceJoin,
-      'voice:leave': this.#voiceLeave,
-      'voice:mute': this.#voiceMute,
-      'voice:publishing': this.#voicePublishing,
-      'voice:refresh': this.#voiceRefresh,
-      'call:start': this.#callStart,
-      'call:answer': this.#callAnswer,
-      'call:hang-up': this.#callHangUp,
-      'call:join': this.#callJoin,
-      'soundpad:play': this.#soundpadPlay,
-      'music:add': this.#musicAdd,
-      'music:control': this.#musicControl,
-      'music:sync': this.#musicSync,
-      'music:clock': this.#musicClock,
-      ink: this.#ink,
-      'presence:activity': this.#presenceActivity,
-      typing: this.#typing,
-      'admin:force-mute': this.#adminForceMute,
-      'admin:move': this.#adminMove,
-    };
-  }
-
   // ------------------------------------------------------------- what people play
 
   /** `{name}`: what they are playing now, or null (or no name) when nothing. */
@@ -438,7 +439,7 @@ export class Realtime {
     else this.#activities.delete(userId);
     this.#deps.journal?.activity(userId, name);
     const now = this.#activities.get(userId);
-    this.broadcast({ type: 'activity', userId, name, since: now?.since ?? null });
+    this.broadcast({ type: EVENTS.activity, userId, name, since: now?.since ?? null });
   }
 
   #activityList() {
@@ -458,17 +459,22 @@ export class Realtime {
       if (this.#clients.get(ws)?.scope === 'private') return null;
       const channel = this.#deps.channels.get(Number(msg.channelId));
       if (!channel || channel.kind !== 'text') return null;
-      const reads = (id) => !channel.password_hash || this.#deps.channels.hasGrant(channel.id, id);
-      if (!reads(user.id)) return null;
-      this.broadcastWhere({ type: 'typing', channelId: channel.id, userId: user.id }, (u) => u.id !== user.id && reads(u.id));
+      // Asked once for this frame, not once per socket the broadcast looks at.
+      const readers = this.#deps.channels.readers(channel);
+      if (readers && !readers.has(user.id)) return null;
+      this.broadcastWhere(
+        { type: EVENTS.typing, channelId: channel.id, userId: user.id },
+        (u) => u.id !== user.id && (!readers || readers.has(u.id)),
+      );
     } else if (msg.conversationId != null) {
       const conversation = this.#deps.dms.get(Number(msg.conversationId));
       if (!conversation) return null;
       const members = DirectMessages.members(conversation);
       if (!members.includes(user.id)) return null;
-      for (const id of members) {
-        if (id !== user.id) this.toUser(id, { type: 'typing', conversationId: conversation.id, userId: user.id });
-      }
+      this.toUsers(
+        members.filter((id) => id !== user.id),
+        { type: EVENTS.typing, conversationId: conversation.id, userId: user.id },
+      );
     }
     return null;
   }
@@ -701,7 +707,7 @@ export class Realtime {
    * Fan out "play this clip" to everyone in the clicker's voice channel.
    *
    * Everyone plays their own locally cached copy. The server never touches
-   * audio -- see the comment on Soundpad in chat.js for why mixing it into the
+   * audio -- see the comment on Soundpad in soundpad.js for why mixing it into the
    * clicker's uplink is the wrong design.
    */
   #soundpadPlay(user, msg) {
@@ -713,16 +719,17 @@ export class Realtime {
     if (!clip) return { type: 'voice:error', error: 'no_such_clip' };
     if (!this.#soundpadThrottle.take(user.id).allowed) return { type: 'voice:error', error: 'slow_down' };
 
-    for (const member of this.#deps.voice.roster(channelId)) {
-      this.toUser(member.userId, {
-        type: 'soundpad:play',
-        channelId,
-        clipId: clip.id,
-        hash: clip.file_hash,
-        name: clip.name,
-        by: user.nickname,
-      });
-    }
+    // Shaped as the soundpad list shapes a clip, so the two cannot drift
+    // apart; the event has always called its id clipId.
+    const shown = publicClip(clip);
+    this.toUsers(this.#deps.voice.roster(channelId).map((m) => m.userId), {
+      type: EVENTS.soundpadPlay,
+      channelId,
+      clipId: shown.id,
+      hash: shown.hash,
+      name: shown.name,
+      by: user.nickname,
+    });
     return { type: 'voice:ok' };
   }
 
@@ -779,7 +786,7 @@ export class Realtime {
 
   /** To everyone in a voice channel, and nobody else: what is playing is for the people hearing it. */
   toChannel(channelId, payload) {
-    for (const member of this.#deps.voice.roster(channelId)) this.toUser(member.userId, payload);
+    this.toUsers(this.#deps.voice.roster(channelId).map((m) => m.userId), payload);
   }
 
   // ------------------------------------------------------------- ink
@@ -821,7 +828,7 @@ export class Realtime {
     }
 
     const payload = {
-      type: 'ink',
+      type: EVENTS.ink,
       ...place.echo,
       mid,
       by: user.id,
@@ -831,9 +838,10 @@ export class Realtime {
       end: Boolean(msg.end),
       clear: Boolean(msg.clear),
     };
-    for (const member of place.rooms.roster(place.id)) {
-      if (member.userId !== user.id) this.toUser(member.userId, payload);
-    }
+    this.toUsers(
+      place.rooms.roster(place.id).map((m) => m.userId).filter((id) => id !== user.id),
+      payload,
+    );
     return { type: 'voice:ok' };
   }
 
@@ -845,8 +853,7 @@ export class Realtime {
    * powers for as long as that socket stayed open.
    */
   #isAdmin(user) {
-    const role = this.#deps.accounts.byId(user.id)?.role;
-    return role === 'owner' || role === 'admin';
+    return isStaff(this.#deps.accounts.byId(user.id));
   }
 
   async #adminForceMute(user, msg) {
@@ -888,7 +895,7 @@ export class Realtime {
     // The target does the actual join, because only their client can open the
     // peer connections. Telling them where to go keeps every WHIP/WHEP session
     // owned by the machine that has the microphone.
-    this.toUser(targetId, { type: 'voice:moved', channelId: toId, by: user.nickname });
+    this.toUser(targetId, { type: EVENTS.voiceMoved, channelId: toId, by: user.nickname });
     return { type: 'voice:ok' };
   }
 
@@ -929,9 +936,42 @@ export class Realtime {
     }
   }
 
+  /**
+   * Send to every socket any of these users has open, background ones
+   * included: one pass over the sockets and one serialisation, however many
+   * people it is for. A voice channel's roster or a conversation's two
+   * people used to be a pass and a JSON.stringify each.
+   *
+   * @param {Iterable<number>} userIds
+   */
+  toUsers(userIds, payload) {
+    const ids = userIds instanceof Set ? userIds : new Set(userIds);
+    if (ids.size === 0) return;
+    this.#fanOut(payload, (client) => client.user != null && ids.has(client.user.id));
+  }
+
   /** Send to every socket a user has open. */
   toUser(userId, payload) {
-    this.#fanOut(payload, (client) => client.user?.id === userId);
+    this.toUsers([userId], payload);
+  }
+
+  /**
+   * Somebody's account changed -- or is new, which every client handles the
+   * same way, by adding them. The row goes out as publicUser shapes it, and
+   * that shape is handed back for the route's own reply.
+   *
+   * @param {import('./types.js').UserRow|import('./types.js').SessionUser} user
+   * @returns {import('./types.js').PublicUser}
+   */
+  announceUser(user) {
+    const shown = publicUser(user);
+    this.broadcast({ type: EVENTS.userUpdated, user: shown });
+    return shown;
+  }
+
+  /** The whole member list again: after somebody is removed or banned, when everything that named them is wrong. */
+  broadcastAccounts() {
+    this.broadcast({ type: EVENTS.accounts, users: this.#deps.accounts.list().map(publicUser) });
   }
 
   /**
@@ -946,7 +986,7 @@ export class Realtime {
   kickUser(userId, reason = 'account removed') {
     for (const [ws, client] of this.#clients) {
       if (client.user?.id !== userId) continue;
-      this.#send(ws, { type: 'kicked', reason });
+      this.#send(ws, { type: EVENTS.kicked, reason });
       try { ws.close(4403, reason); } catch { /* already going */ }
     }
   }
@@ -1020,7 +1060,7 @@ export class Realtime {
     // The last person leaving ends the music, and lets go of its files.
     this.#deps.music?.onRoster(channelId, roster);
     this.broadcast({
-      type: 'voice:roster',
+      type: EVENTS.voiceRoster,
       channelId,
       roster,
     });
@@ -1029,7 +1069,7 @@ export class Realtime {
   /** The channel list changed: everyone needs the new one. */
   broadcastChannels() {
     this.broadcast({
-      type: 'channels',
+      type: EVENTS.channels,
       channels: this.#deps.channels.list().map(publicChannel),
       groups: this.#deps.channels.groups().map(publicGroup),
     });
@@ -1051,7 +1091,7 @@ export class Realtime {
       if (!this.#writable(ws)) continue;
       // Stringified once per Host too, the same way #fanOut does it.
       try {
-        ws.send(forHost.text ??= JSON.stringify({ type: 'streams', streams: forHost.streams }));
+        ws.send(forHost.text ??= JSON.stringify({ type: EVENTS.streams, streams: forHost.streams }));
       } catch { /* closing */ }
     }
   }

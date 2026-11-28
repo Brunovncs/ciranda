@@ -12,6 +12,7 @@ import { randomBytes, createHash, timingSafeEqual, scrypt as scryptCb } from 'no
 import { promisify } from 'node:util';
 
 import { isSystemName, normalizeName } from './rooms.js';
+import { transaction } from './db.js';
 
 const scrypt = promisify(scryptCb);
 
@@ -34,8 +35,10 @@ const SESSION_TOUCH_MS = 60 * 60 * 1000;
 
 const NICKNAME_RE = /^[a-z0-9][a-z0-9_-]{1,19}$/;
 
-/** Roles, most privileged first. */
-export /*
+/** The most nicknames idsByNickname looks up by name; more are matched against the member list. */
+const MAX_LOOKUP = 200;
+
+/*
  * How long a display name may be, in CODE POINTS rather than UTF-16 units.
  *
  * `.length` counts an emoji as two and a flag as four, so a limit written
@@ -45,7 +48,20 @@ export /*
  */
 const MAX_DISPLAY_NAME = 32;
 
-const ROLES = ['owner', 'admin', 'member'];
+/** The roles by name, so a typo in one is a ReferenceError rather than a check that never passes. */
+export const ROLE = Object.freeze({ owner: 'owner', admin: 'admin', member: 'member' });
+
+/** Roles, most privileged first. */
+export const ROLES = Object.freeze([ROLE.owner, ROLE.admin, ROLE.member]);
+
+/** The roles that moderate: may delete anybody's message, run channels, move people. */
+export const STAFF = Object.freeze([ROLE.owner, ROLE.admin]);
+
+/**
+ * Whether a user row is staff. Only as current as the row: a socket's user
+ * was read at hello, so for anything that outlives a request ask byId() first.
+ */
+export const isStaff = (user) => STAFF.includes(user?.role);
 
 /**
  * "Pedro Lucas" is accepted and stored as `pedrolucas` -- the nickname becomes
@@ -243,6 +259,32 @@ export class Accounts {
     return this.#q.list.all();
   }
 
+  /**
+   * Ids by nickname, for those of these nicknames that are somebody here
+   * (not banned, as list() leaves them out): what a page of messages'
+   * mentions resolve against, without reading the whole member list for a
+   * message that names nobody. Prepared on the spot, as the list varies.
+   *
+   * @param {string[]} nicknames  folded
+   * @returns {Map<string, number>}
+   */
+  idsByNickname(nicknames) {
+    const wanted = [...new Set(nicknames)];
+    if (!wanted.length) return new Map();
+    // A page can name more people than a friends' server has -- fifty
+    // messages of @-anything -- and past SQLite's limit on bound values the
+    // query would throw. More names than that is cheaper to answer from the
+    // member list, which is what this used to read every time.
+    if (wanted.length > MAX_LOOKUP) {
+      const everyone = new Map(this.list().map((u) => [u.nickname, u.id]));
+      return new Map(wanted.filter((n) => everyone.has(n)).map((n) => [n, everyone.get(n)]));
+    }
+    const rows = this.#db.prepare(
+      `SELECT id, nickname FROM users WHERE banned_at IS NULL AND nickname IN (${wanted.map(() => '?').join(',')})`,
+    ).all(...wanted);
+    return new Map(rows.map((r) => [r.nickname, r.id]));
+  }
+
   /** Every account, the banned included, for the operations API. */
   listAll() {
     return this.#q.listAll.all();
@@ -354,7 +396,7 @@ export class Accounts {
   ban(userId) {
     const user = this.#q.byId.get(userId);
     if (!user) return { ok: false, error: 'no_such_user' };
-    if (user.role === 'owner') return { ok: false, error: 'cannot_ban_owner' };
+    if (user.role === ROLE.owner) return { ok: false, error: 'cannot_ban_owner' };
     // Banning twice keeps the first date: that is when it happened.
     if (user.banned_at == null) this.#q.setBanned.run(Date.now(), userId);
     this.#q.dropUserSessions.run(userId);
@@ -391,20 +433,13 @@ export class Accounts {
     if (!user) return { ok: false, error: 'no_such_user' };
     // The last owner cannot demote themselves: a server with no owner has no
     // way back short of editing the database by hand.
-    if (user.role === 'owner' && role !== 'owner' && this.#q.countOwners.get().n <= 1) {
+    if (user.role === ROLE.owner && role !== ROLE.owner && this.#q.countOwners.get().n <= 1) {
       return { ok: false, error: 'last_owner' };
     }
     this.#q.setRole.run(role, userId);
     return { ok: true, user: this.#q.byId.get(userId) };
   }
 
-  /**
-   * Point this account at a stored file, or at nothing.
-   *
-   * Returns the hash it was pointing at before, because the caller owns the
-   * reference counting: setting a new picture has to give the old file's
-   * reference back or the uploads directory only ever grows.
-   */
   /**
    * Set, or clear, somebody's display name.
    *
@@ -478,12 +513,11 @@ export class Accounts {
     if (!user) return { ok: false, error: 'no_such_user' };
     // A server with no owner has no way back short of editing the database
     // by hand -- the same reason the last owner cannot demote themselves.
-    if (user.role === 'owner') return { ok: false, error: 'cannot_remove_owner' };
+    if (user.role === ROLE.owner) return { ok: false, error: 'cannot_remove_owner' };
 
     const messages = this.#q.countMessages.get(userId).n;
 
-    this.#db.exec('BEGIN');
-    try {
+    transaction(this.#db, () => {
       this.#q.releaseAttachments.run(userId, userId);
       this.#q.dropMessageFts.run(userId);
       this.#q.dropMessages.run(userId);
@@ -495,11 +529,7 @@ export class Accounts {
       this.#q.dropVoiceSessions.run(userId);
       this.#q.dropActivitySessions.run(userId);
       this.#q.dropUser.run(userId);
-      this.#db.exec('COMMIT');
-    } catch (err) {
-      this.#db.exec('ROLLBACK');
-      throw err;
-    }
+    });
     return { ok: true, user, messages };
   }
 
@@ -512,6 +542,13 @@ export class Accounts {
     return { ok: true, user: this.#q.byId.get(user.id) };
   }
 
+  /**
+   * Point this account at a stored file, or at nothing.
+   *
+   * Returns the hash it was pointing at before, because the caller owns the
+   * reference counting: setting a new picture has to give the old file's
+   * reference back or the uploads directory only ever grows.
+   */
   setAvatar(userId, hash) {
     const user = this.#q.byId.get(userId);
     if (!user) return { ok: false, error: 'no_such_user' };
@@ -597,7 +634,7 @@ export function claimOwner(accounts, metaStore, userId, offered) {
   const a = createHash('sha256').update(String(offered)).digest();
   const b = createHash('sha256').update(expected).digest();
   if (!timingSafeEqual(a, b)) return false;
-  accounts.setRole(userId, 'owner');
+  accounts.setRole(userId, ROLE.owner);
   metaStore.delete('owner_token');
   console.log('[accounts] owner claimed');
   return true;

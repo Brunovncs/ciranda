@@ -10,105 +10,27 @@
 
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import http from 'node:http';
-import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { dirname, resolve } from 'node:path';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { resolve } from 'node:path';
 
 import { DatabaseSync } from 'node:sqlite';
 
 import { ServerSettings } from '../src/server-settings.js';
+import { startServer } from './helpers/harness.js';
 
-const here = dirname(fileURLToPath(import.meta.url));
-const serverEntry = resolve(here, '..', 'src', 'index.js');
-
-// Unique across the suite: node --test runs these files in PARALLEL.
-const FAKE_MTX_PORT = 19996;
-const HARMONY_PORT = 18088;
-const BASE = `http://127.0.0.1:${HARMONY_PORT}`;
-
-let fakeMtx;
-let child;
-let dataDir;
-let ownerKey = null;
+let harmony;
 let ownerToken;
 let adminToken;
 let memberToken;
 let textChannelId;
 
-function startFakeMediaMtx() {
-  return new Promise((done) => {
-    fakeMtx = http.createServer((_req, res) => {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ itemCount: 0, pageCount: 0, items: [] }));
-    });
-    fakeMtx.listen(FAKE_MTX_PORT, '127.0.0.1', done);
-  });
-}
-
-function startHarmony() {
-  return new Promise((done, fail) => {
-    child = spawn(process.execPath, [serverEntry], {
-      env: {
-        ...process.env,
-        HARMONY_PORT: String(HARMONY_PORT),
-        HARMONY_HOST: '127.0.0.1',
-        HARMONY_DATA_DIR: dataDir,
-        HARMONY_MEDIAMTX_API: `http://127.0.0.1:${FAKE_MTX_PORT}`,
-        HARMONY_POLL_INTERVAL_MS: '500',
-        HARMONY_SIGNALING_URL: 'http://media.test:8889',
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    const timer = setTimeout(() => fail(new Error('server did not start')), 10_000);
-    let out = '';
-    child.stdout.on('data', (buf) => {
-      out += buf.toString();
-      const match = /^\s*│\s+([A-Za-z0-9_-]{20,})\s+│$/m.exec(out);
-      if (match) ownerKey = match[1];
-      if (out.includes('control server on')) {
-        clearTimeout(timer);
-        done();
-      }
-    });
-    child.stderr.on('data', (b) => process.stderr.write(`[server] ${b}`));
-  });
-}
-
-function stopHarmony() {
-  return new Promise((done) => {
-    if (!child || child.exitCode !== null) return done();
-    child.once('exit', () => done());
-    child.kill('SIGTERM');
-    setTimeout(() => { child.kill('SIGKILL'); done(); }, 4000).unref();
-  });
-}
-
 /** `password` is the SHARED door key, not an account's. */
-const api = async (path, { method = 'GET', body, token, password } = {}) => {
-  const res = await fetch(`${BASE}${path}`, {
-    method,
-    headers: {
-      ...(body ? { 'Content-Type': 'application/json' } : {}),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(password ? { 'x-harmony-password': password } : {}),
-    },
-    ...(body ? { body: JSON.stringify(body) } : {}),
-  });
-  let json = null;
-  try { json = await res.json(); } catch { /* 204 */ }
-  return { status: res.status, body: json };
-};
+const api = (path, options) => harmony.api(path, options);
 
 before(async () => {
-  dataDir = mkdtempSync(resolve(tmpdir(), 'harmony-owner-'));
-  await startFakeMediaMtx();
-  await startHarmony();
+  harmony = await startServer({ prefix: 'harmony-owner-' });
 
   ownerToken = (await api('/api/accounts/register', {
-    method: 'POST', body: { nickname: 'chief', password: 'hunter22', ownerKey },
+    method: 'POST', body: { nickname: 'chief', password: 'hunter22', ownerKey: harmony.ownerKey },
   })).body.token;
   adminToken = (await api('/api/accounts/register', {
     method: 'POST', body: { nickname: 'deputy', password: 'hunter22' },
@@ -127,9 +49,7 @@ before(async () => {
 });
 
 after(async () => {
-  await stopHarmony();
-  await new Promise((done) => fakeMtx.close(done));
-  rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  await harmony?.stop();
 });
 
 // ---------------------------------------------------------------------------
@@ -230,7 +150,7 @@ describe('removing an account', () => {
 // ---------------------------------------------------------------------------
 
 const upload = async (bytes, type, token) => {
-  const res = await fetch(`${BASE}/api/uploads`, {
+  const res = await fetch(`${harmony.base}/api/uploads`, {
     method: 'POST',
     headers: { 'Content-Type': type, Authorization: `Bearer ${token}` },
     body: bytes,
@@ -240,21 +160,9 @@ const upload = async (bytes, type, token) => {
 
 /** Signs a socket in and collects what it is sent. */
 async function listen(token) {
-  const ws = new WebSocket(`ws://127.0.0.1:${HARMONY_PORT}/ws`);
-  const inbox = [];
-  ws.addEventListener('message', (e) => inbox.push(JSON.parse(e.data)));
-  await new Promise((done) => ws.addEventListener('open', done, { once: true }));
-  ws.send(JSON.stringify({ type: 'hello', token, rid: 'hello' }));
-  const next = async (match) => {
-    for (let i = 0; i < 100; i += 1) {
-      const found = inbox.find(match);
-      if (found) return found;
-      await new Promise((done) => setTimeout(done, 50));
-    }
-    throw new Error(`timed out; saw ${JSON.stringify(inbox.map((m) => m.type))}`);
-  };
-  await next((m) => m.rid === 'hello');
-  return { next, close: () => ws.close() };
+  const client = harmony.connect(token);
+  await client.hello();
+  return { next: client.next, close: () => client.close() };
 }
 
 describe('the server picture', () => {
@@ -306,14 +214,14 @@ describe('the server picture', () => {
   });
 
   it('can be downloaded before signing in, and nothing else can', async () => {
-    const res = await fetch(`${BASE}/api/server/icon/${picture}`);
+    const res = await fetch(`${harmony.base}/api/server/icon/${picture}`);
     assert.equal(res.status, 200);
     assert.equal(res.headers.get('content-type'), 'image/png');
     assert.equal(await res.text(), 'a picture of the server');
 
-    assert.equal((await fetch(`${BASE}/api/server/icon/${other}`)).status, 404,
+    assert.equal((await fetch(`${harmony.base}/api/server/icon/${other}`)).status, 404,
       'an upload that is not the picture stays behind sign-in');
-    assert.equal((await fetch(`${BASE}/api/uploads/${picture}`)).status, 401);
+    assert.equal((await fetch(`${harmony.base}/api/uploads/${picture}`)).status, 401);
   });
 
   it('is left alone by a rename', async () => {
@@ -326,13 +234,12 @@ describe('the server picture', () => {
     const res = await api('/api/server', { method: 'POST', body: { iconHash: null }, token: ownerToken });
     assert.equal(res.status, 200);
     assert.equal(res.body.server.logo, null);
-    assert.equal((await fetch(`${BASE}/api/server/icon/${picture}`)).status, 404);
+    assert.equal((await fetch(`${harmony.base}/api/server/icon/${picture}`)).status, 404);
   });
 
   it('SURVIVES A RESTART', async () => {
     await api('/api/server', { method: 'POST', body: { iconHash: picture }, token: ownerToken });
-    await stopHarmony();
-    await startHarmony();
+    await harmony.restart();
     assert.equal((await api('/api/health')).body.logo, picture);
   });
 });
@@ -416,8 +323,8 @@ describe('server settings', () => {
     const hash = (await api('/api/health', { password: 'letmeinplease' })).body.logo;
     assert.ok(hash, 'the picture section left one set');
     assert.equal((await api('/api/health')).body.logo, undefined);
-    assert.equal((await fetch(`${BASE}/api/server/icon/${hash}`)).status, 401);
-    const opened = await fetch(`${BASE}/api/server/icon/${hash}`, {
+    assert.equal((await fetch(`${harmony.base}/api/server/icon/${hash}`)).status, 401);
+    const opened = await fetch(`${harmony.base}/api/server/icon/${hash}`, {
       headers: { 'x-harmony-password': 'letmeinplease' },
     });
     assert.equal(opened.status, 200);
@@ -453,8 +360,7 @@ describe('server settings', () => {
   it('SURVIVE A RESTART', async () => {
     // The whole point of storing them: the environment still says one
     // thing and the server has to keep saying the other.
-    await stopHarmony();
-    await startHarmony();
+    await harmony.restart();
     const res = await api('/api/health');
     assert.equal(res.body.name, 'Still Here');
     assert.equal(res.body.passwordRequired, false);
@@ -480,7 +386,7 @@ const memoryMeta = (initial = {}) => {
 
 /** How many references the server holds on an upload, read straight from its database. */
 const refsOf = (hash) => {
-  const db = new DatabaseSync(resolve(dataDir, 'harmony.db'), { readOnly: true });
+  const db = new DatabaseSync(resolve(harmony.dataDir, 'harmony.db'), { readOnly: true });
   try {
     return db.prepare('SELECT refs FROM uploads WHERE hash = ?').get(hash)?.refs;
   } finally {
@@ -536,7 +442,7 @@ describe('the server logo', () => {
     const view = (await api('/api/server', { token: ownerToken })).body.server;
     assert.equal(view.logo, hash);
     assert.equal((await api('/api/health')).body.logo, hash);
-    assert.equal((await fetch(`${BASE}/api/server/icon/${hash}`)).status, 200);
+    assert.equal((await fetch(`${harmony.base}/api/server/icon/${hash}`)).status, 200);
   });
 
   it('NEVER GOES OUT UNDER BOTH NAMES: clients from 4.0.8 refuse that', async () => {
@@ -555,7 +461,7 @@ describe('the server logo', () => {
   });
 
   it('is served with no login at all -- the server list asks without a session', async () => {
-    const res = await fetch(`${BASE}/api/server/logo`);
+    const res = await fetch(`${harmony.base}/api/server/logo`);
     assert.equal(res.status, 200);
     assert.equal(res.headers.get('content-type'), 'image/png');
     assert.equal(res.headers.get('x-harmony-hash'), hash);
@@ -563,17 +469,17 @@ describe('the server logo', () => {
   });
 
   it('is not cached as if it could never change -- the path stays put when it does', async () => {
-    const res = await fetch(`${BASE}/api/server/logo`);
+    const res = await fetch(`${harmony.base}/api/server/logo`);
     assert.doesNotMatch(res.headers.get('cache-control'), /immutable/);
   });
 
   it('BUT STILL BEHIND THE DOOR PASSWORD', async () => {
     await api('/api/server', { method: 'POST', body: { password: 'logodoor' }, token: ownerToken });
     try {
-      assert.equal((await fetch(`${BASE}/api/server/logo`)).status, 401);
+      assert.equal((await fetch(`${harmony.base}/api/server/logo`)).status, 401);
       // Nor does health hand out the hash to somebody without the key.
       assert.equal((await api('/api/health')).body.logo, undefined);
-      const res = await fetch(`${BASE}/api/server/logo`, { headers: { 'x-harmony-password': 'logodoor' } });
+      const res = await fetch(`${harmony.base}/api/server/logo`, { headers: { 'x-harmony-password': 'logodoor' } });
       assert.equal(res.status, 200);
       assert.equal((await api('/api/health', { password: 'logodoor' })).body.logo, hash);
     } finally {
@@ -584,10 +490,9 @@ describe('the server logo', () => {
   });
 
   it('SURVIVES A RESTART', async () => {
-    await stopHarmony();
-    await startHarmony();
+    await harmony.restart();
     assert.equal((await api('/api/health')).body.logo, hash);
-    assert.equal((await fetch(`${BASE}/api/server/logo`)).status, 200);
+    assert.equal((await fetch(`${harmony.base}/api/server/logo`)).status, 200);
   });
 
   it('is picked up from a database the other line wrote', () => {

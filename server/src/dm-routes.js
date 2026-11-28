@@ -11,21 +11,26 @@
 import {
   DirectMessages, ownKey, publicConversation, publicDmMessage, publicKey,
 } from './dms.js';
+import { isHash } from './file-store.js';
+import { requireLogin } from './http/guards.js';
+import { idParam, refuse, sendStored, tooMany } from './http/respond.js';
 import { Throttle } from './throttle.js';
+import { EVENTS } from './types.js';
 
 /**
  * Mount the routes.
  *
  * @param {import('express').Express} app
  * @param {object} deps
- * @param {import('express').RequestHandler} deps.requireLogin
  * @param {DirectMessages} deps.dms
- * @param {import('./chat.js').Chat} deps.chat
+ * @param {import('./file-store.js').FileStore} deps.files
  * @param {import('./accounts.js').Accounts} deps.accounts
- * @param {(userIds: number[], payload: object) => void} deps.push
- * @param {(payload: object) => void} deps.broadcast
+ * @param {import('./calls.js').Calls} deps.calls
+ * @param {import('./realtime.js').Realtime} deps.realtime
  */
-export function mountDirectMessages(app, { requireLogin, dms, chat, accounts, push, broadcast }) {
+export function mountDirectMessages(app, { dms, files, accounts, calls, realtime }) {
+  const push = (userIds, payload) => realtime.toUsers(userIds, payload);
+
   // Generous for a person, tight for a script. Separate buckets, so a burst
   // of reactions does not stop somebody replying.
   const sending = new Throttle({ burst: 20, perSecond: 2 });
@@ -33,62 +38,33 @@ export function mountDirectMessages(app, { requireLogin, dms, chat, accounts, pu
   const uploading = new Throttle({ burst: 10, perSecond: 0.2 });
   const rekeying = new Throttle({ burst: 5, perSecond: 1 / 60 });
 
-  const slowDown = (res, gate) => {
-    res.set('Retry-After', String(gate.retryAfterSec));
-    return res.status(429).json({
-      error: 'slow_down',
-      retryAfterSec: gate.retryAfterSec,
-      message: 'Too much at once. Wait a moment and try again.',
-    });
-  };
-
   const throttled = (bucket) => (req, res, next) => {
     const gate = bucket.take(req.user.id);
-    return gate.allowed ? next() : slowDown(res, gate);
+    return gate.allowed ? next() : tooMany(res, gate);
   };
 
   /** The conversation in :id, if the caller is in it. Attaches it as req.conversation. */
   const conversation = (req, res, next) => {
-    const c = dms.forUser(req.user.id, Number.parseInt(req.params.id, 10));
-    if (!c) return res.status(404).json({ error: 'no_such_conversation' });
+    const c = dms.forUser(req.user.id, idParam(req));
+    if (!c) return refuse(res, 'no_such_conversation');
     req.conversation = c;
     return next();
   };
 
   /** The message in :id and its conversation, if the caller is in it and has not deleted it. */
   const dmMessage = (req, res, next) => {
-    const m = dms.message(Number.parseInt(req.params.id, 10));
+    const m = dms.message(idParam(req));
     const c = m && dms.forUser(req.user.id, m.conversation_id);
-    if (!m || !c || !dms.visibleTo(m, req.user.id)) return res.status(404).json({ error: 'no_such_message' });
+    if (!m || !c || !dms.visibleTo(m, req.user.id)) return refuse(res, 'no_such_message');
     req.dmMessage = m;
     req.conversation = c;
     return next();
   };
 
-  /** A refusal from DirectMessages as an HTTP answer. */
-  const refuse = (res, result) => {
-    const status = {
-      stale_key: 409,
-      no_key: 409,
-      peer_has_no_key: 409,
-      blocked: 403,
-      no_such_message: 404,
-    }[result.error] ?? 400;
-    const messages = {
-      stale_key: 'A key changed. Seal it again with the current keys.',
-      no_key: 'Set up your private messages first.',
-      peer_has_no_key: 'They have not set up private messages yet.',
-      blocked: 'You cannot send messages in this conversation.',
-      bad_message: 'That is not a sealed message.',
-      bad_key: 'That is not a key.',
-      no_such_message: 'No such message.',
-    };
-    return res.status(status).json({
-      error: result.error,
-      message: messages[result.error],
-      ...(result.keys ? { keys: result.keys.map(publicKey) } : {}),
-    });
-  };
+  /** A refusal from DirectMessages, with the current keys when it was a stale one. */
+  const refuseDm = (res, result) => refuse(res, result.error, {
+    ...(result.keys ? { keys: result.keys.map(publicKey) } : {}),
+  });
 
   /** Messages for a client, with their reactions and every key needed to open them. */
   const forClient = (messages) => {
@@ -139,15 +115,15 @@ export function mountDirectMessages(app, { requireLogin, dms, chat, accounts, pu
    */
   app.post('/api/keys', requireLogin, throttled(rekeying), (req, res) => {
     const result = dms.addKey(req.user.id, req.body?.publicKey, req.body?.wrapped);
-    if (!result.ok) return refuse(res, result);
-    broadcast({ type: 'keys:changed', key: publicKey(result.key) });
+    if (!result.ok) return refuseDm(res, result);
+    realtime.broadcast({ type: EVENTS.keysChanged, key: publicKey(result.key) });
     return res.status(201).json({ key: ownKey(result.key) });
   });
 
   /** Seal your current key under a new recovery key. Nothing anybody else sees changes. */
   app.post('/api/keys/wrap', requireLogin, throttled(rekeying), (req, res) => {
     const result = dms.rewrap(req.user.id, req.body?.keyId, req.body?.wrapped);
-    if (!result.ok) return refuse(res, result);
+    if (!result.ok) return refuseDm(res, result);
     return res.json({ key: ownKey(result.key) });
   });
 
@@ -174,10 +150,8 @@ export function mountDirectMessages(app, { requireLogin, dms, chat, accounts, pu
   /** Open the conversation with somebody, making it if it does not exist. */
   app.post('/api/dms', requireLogin, (req, res) => {
     const peerId = Number.parseInt(req.body?.userId, 10);
-    if (peerId === req.user.id) {
-      return res.status(400).json({ error: 'not_yourself', message: 'That is you.' });
-    }
-    if (!accounts.byId(peerId)) return res.status(404).json({ error: 'no_such_user' });
+    if (peerId === req.user.id) return refuse(res, 'not_yourself');
+    if (!accounts.byId(peerId)) return refuse(res, 'no_such_user');
     const { conversation: c, created } = dms.open(req.user.id, peerId);
     return res.status(created ? 201 : 200).json({ conversation: publicConversation(c) });
   });
@@ -185,11 +159,9 @@ export function mountDirectMessages(app, { requireLogin, dms, chat, accounts, pu
   /** Block or unblock somebody. Either way round, nothing passes between you while it holds. */
   app.post('/api/dms/blocks', requireLogin, (req, res) => {
     const userId = Number.parseInt(req.body?.userId, 10);
-    if (userId === req.user.id || !accounts.byId(userId)) {
-      return res.status(404).json({ error: 'no_such_user' });
-    }
+    if (userId === req.user.id || !accounts.byId(userId)) return refuse(res, 'no_such_user');
     const blocked = dms.setBlocked(req.user.id, userId, req.body?.blocked !== false);
-    push([req.user.id], { type: 'dm:blocks', blocked });
+    push([req.user.id], { type: EVENTS.dmBlocks, blocked });
     return res.json({ blocked });
   });
 
@@ -211,19 +183,19 @@ export function mountDirectMessages(app, { requireLogin, dms, chat, accounts, pu
    */
   app.post('/api/dms/:id/clear', requireLogin, conversation, (req, res) => {
     const clearedId = dms.clear(req.conversation, req.user.id);
-    push([req.user.id], { type: 'dm:cleared', conversationId: req.conversation.id, clearedId });
+    push([req.user.id], { type: EVENTS.dmCleared, conversationId: req.conversation.id, clearedId });
     res.json({ clearedId });
   });
 
   app.post('/api/dms/:id/messages', requireLogin, conversation, throttled(sending), (req, res) => {
     const c = req.conversation;
     if (dms.isBlocked(req.user.id, DirectMessages.peerOf(c, req.user.id))) {
-      return refuse(res, { error: 'blocked' });
+      return refuse(res, 'blocked');
     }
 
     const hash = req.body?.attachmentHash ?? null;
-    if (hash !== null && !(/^[0-9a-f]{64}$/.test(String(hash)) && chat.isSealed(String(hash)))) {
-      return res.status(400).json({ error: 'no_such_upload', message: 'Upload the file first.' });
+    if (hash !== null && !(isHash(String(hash)) && files.isSealed(String(hash)))) {
+      return refuse(res, 'no_such_upload');
     }
 
     const result = dms.post({
@@ -234,12 +206,12 @@ export function mountDirectMessages(app, { requireLogin, dms, chat, accounts, pu
       recipientKey: req.body?.recipientKey,
       attachmentHash: hash,
     });
-    if (!result.ok) return refuse(res, result);
+    if (!result.ok) return refuseDm(res, result);
 
     // Writing is reading: your own message moves your mark past everything before it.
     dms.markRead(c.id, req.user.id, result.message.id);
     const message = publicDmMessage(result.message);
-    push(members(c), { type: 'dm:message', message, conversation: publicConversation(dms.get(c.id)) });
+    push(members(c), { type: EVENTS.dmMessage, message, conversation: publicConversation(dms.get(c.id)) });
     return res.status(201).json({ message });
   });
 
@@ -249,7 +221,7 @@ export function mountDirectMessages(app, { requireLogin, dms, chat, accounts, pu
    */
   app.post('/api/dms/:id/read', requireLogin, conversation, (req, res) => {
     const lastReadId = dms.markRead(req.conversation.id, req.user.id, req.body?.upTo);
-    push([req.user.id], { type: 'dm:read', conversationId: req.conversation.id, lastReadId });
+    push([req.user.id], { type: EVENTS.dmRead, conversationId: req.conversation.id, lastReadId });
     res.json({ lastReadId });
   });
 
@@ -258,7 +230,7 @@ export function mountDirectMessages(app, { requireLogin, dms, chat, accounts, pu
    * them, so there is nothing to check but the size. The quota and the
    * eviction of files nobody sent apply exactly as to any other upload.
    *
-   * Read as a stream into a file, as /api/uploads is (see Chat.receive), not
+   * Read as a stream into a file, as /api/uploads is (see FileStore.receive), not
    * held whole in memory and written synchronously.
    */
   app.post('/api/dms/:id/uploads', requireLogin, conversation, throttled(uploading), async (req, res) => {
@@ -267,22 +239,19 @@ export function mountDirectMessages(app, { requireLogin, dms, chat, accounts, pu
     const unread = () => { if (!req.complete) res.set('Connection', 'close'); };
     const tooLarge = () => {
       unread();
-      return res.status(413).json({
-        error: 'file_too_large',
-        message: `Files are limited to ${Math.round(chat.requestLimit() / 1024 / 1024)} MB.`,
-      });
+      return refuse(res, 'file_too_large', { about: files.requestLimit() });
     };
     if ((req.get('content-encoding') ?? 'identity').toLowerCase() !== 'identity') {
       unread();
-      return res.status(415).json({ error: 'unsupported_encoding', message: 'Send the file uncompressed.' });
+      return refuse(res, 'unsupported_encoding');
     }
     // The one-request cap, or the owner's limit when lower: a sealed file is
     // sealed whole on the client, so it never comes in pieces.
-    if (Number(req.get('content-length')) > chat.requestLimit({ sealed: true })) return tooLarge();
+    if (Number(req.get('content-length')) > files.requestLimit({ sealed: true })) return tooLarge();
 
     let result;
     try {
-      result = await chat.receive(req, null, { sealed: true });
+      result = await files.receive(req, null, { sealed: true });
     } catch (err) {
       unread();
       throw err;
@@ -291,29 +260,27 @@ export function mountDirectMessages(app, { requireLogin, dms, chat, accounts, pu
       if (result.error === 'aborted') return undefined;
       if (result.error === 'file_too_large') return tooLarge();
       unread();
-      const full = result.error === 'server_full' || result.error === 'disk_full';
-      return res.status(full ? 507 : 400).json({ error: result.error });
+      // The quota and the disk are 507s; a hash already kept unsealed, or nothing sent, 400s.
+      return refuse(res, result.error);
     }
     return res.status(201).json({ hash: result.upload.hash, bytes: result.upload.bytes });
   });
 
   /** A sealed file, to the two people of the conversation it was sent in, and only them. */
-  app.get('/api/dms/:id/uploads/:hash', requireLogin, conversation, (req, res) => {
+  app.get('/api/dms/:id/uploads/:hash', requireLogin, conversation, (req, res, next) => {
     const hash = String(req.params.hash);
-    if (!/^[0-9a-f]{64}$/.test(hash) || !dms.hasAttachment(req.conversation.id, req.user.id, hash)) {
-      return res.status(404).json({ error: 'no_such_file' });
+    if (!isHash(hash) || !dms.hasAttachment(req.conversation.id, req.user.id, hash)) {
+      return refuse(res, 'no_such_file');
     }
-    const info = chat.fileInfo(hash);
-    if (!info) return res.status(404).json({ error: 'no_such_file' });
+    const info = files.fileInfo(hash);
+    if (!info) return refuse(res, 'no_such_file');
     res.set('Content-Type', 'application/octet-stream');
     res.set('X-Content-Type-Options', 'nosniff');
     res.set('Content-Security-Policy', "default-src 'none'; sandbox");
     // Content-addressed and sealed: it never changes, and no shared cache has
     // any business keeping a copy.
     res.set('Cache-Control', 'private, max-age=31536000, immutable');
-    // The path is built from a checked hash, so a dot-folder in it is the data
-    // directory's (~/.ciranda): Express 5 would otherwise answer 404 for it.
-    return res.sendFile(info.path, { dotfiles: 'allow' });
+    return sendStored(res, next, info.path);
   });
 
   // ------------------------------------------------------- one message
@@ -322,16 +289,16 @@ export function mountDirectMessages(app, { requireLogin, dms, chat, accounts, pu
   app.post('/api/dm-messages/:id/edit', requireLogin, dmMessage, throttled(sending), (req, res) => {
     const m = req.dmMessage;
     if (m.user_id !== req.user.id) {
-      return res.status(403).json({ error: 'forbidden', message: 'You can only edit your own messages.' });
+      return refuse(res, 'forbidden', { message: 'You can only edit your own messages.' });
     }
     const result = dms.edit(m, req.conversation, {
       sealed: req.body?.sealed,
       senderKey: req.body?.senderKey,
       recipientKey: req.body?.recipientKey,
     });
-    if (!result.ok) return refuse(res, result);
+    if (!result.ok) return refuseDm(res, result);
     const { messages: [message] } = forClient(result.message);
-    push(seeing(req.conversation, m), { type: 'dm:updated', message });
+    push(seeing(req.conversation, m), { type: EVENTS.dmUpdated, message });
     return res.json({ message });
   });
 
@@ -344,11 +311,11 @@ export function mountDirectMessages(app, { requireLogin, dms, chat, accounts, pu
   app.post('/api/dm-messages/:id/delete', requireLogin, dmMessage, (req, res) => {
     const m = req.dmMessage;
     if (m.user_id !== req.user.id || m.kind !== 'text') {
-      return res.status(403).json({ error: 'forbidden', message: 'Not your message.' });
+      return refuse(res, 'forbidden', { message: 'Not your message.' });
     }
     dms.remove(m);
     push(seeing(req.conversation, m), {
-      type: 'dm:deleted', id: m.id, conversationId: req.conversation.id,
+      type: EVENTS.dmDeleted, id: m.id, conversationId: req.conversation.id,
     });
     return res.json({ ok: true });
   });
@@ -361,7 +328,7 @@ export function mountDirectMessages(app, { requireLogin, dms, chat, accounts, pu
     const c = req.conversation;
     const sealed = req.body?.sealed ?? null;
     if (sealed !== null && dms.isBlocked(req.user.id, DirectMessages.peerOf(c, req.user.id))) {
-      return refuse(res, { error: 'blocked' });
+      return refuse(res, 'blocked');
     }
     const result = dms.setReaction({
       message: req.dmMessage,
@@ -371,11 +338,30 @@ export function mountDirectMessages(app, { requireLogin, dms, chat, accounts, pu
       senderKey: req.body?.senderKey,
       recipientKey: req.body?.recipientKey,
     });
-    if (!result.ok) return refuse(res, result);
+    if (!result.ok) return refuseDm(res, result);
     const reactions = dms.reactionsFor([req.dmMessage.id]).get(req.dmMessage.id) ?? [];
     push(seeing(c, req.dmMessage), {
-      type: 'dm:reactions', id: req.dmMessage.id, conversationId: c.id, reactions,
+      type: EVENTS.dmReactions, id: req.dmMessage.id, conversationId: c.id, reactions,
     });
     return res.json({ reactions });
+  });
+
+  // ------------------------------------------------------------- the inbox
+
+  /**
+   * Whether anything arrived, for a client that keeps this server in the
+   * background with no socket open: the newest private message and whether a
+   * call is ringing for you. Cheap on purpose, since it is asked every 15
+   * seconds; the client opens a socket only once the answer changes. Asking
+   * also keeps you reachable, so a call to you rings instead of being missed.
+   */
+  app.get('/api/inbox', requireLogin, (req, res) => {
+    realtime.notePoll(req.user.id);
+    const mine = calls.forUser(req.user.id);
+    res.json({
+      latest: dms.latest(req.user.id),
+      ringing: mine.some((c) => c.state === 'ringing' && c.calleeId === req.user.id),
+      inCall: mine.some((c) => c.state === 'active'),
+    });
   });
 }

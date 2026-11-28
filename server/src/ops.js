@@ -26,7 +26,9 @@ import { DatabaseSync, backup } from 'node:sqlite';
 import express from 'express';
 
 import { secretsMatch } from './auth.js';
-import { issueOwnerToken, publicUser } from './accounts.js';
+import { ROLE, issueOwnerToken } from './accounts.js';
+import { idParam } from './http/respond.js';
+import { EVENTS } from './types.js';
 
 /**
  * Shorter than this is refused outright. The token is the whole of the
@@ -54,12 +56,12 @@ const BACKUP_PREFIX = '.ops-backup-';
  * @param {import('./accounts.js').Accounts} deps.accounts
  * @param {{get: (k: string) => string|null}} deps.metaStore
  * @param {import('./server-settings.js').ServerSettings} deps.serverSettings
- * @param {import('./chat.js').Chat} deps.chat
+ * @param {import('./file-store.js').FileStore} deps.files
  * @param {import('./channels.js').Channels} deps.channels
  * @param {import('./channels.js').VoiceRooms} deps.voice
  * @param {import('./calls.js').Calls} deps.calls
  * @param {import('./auth.js').AccountLockout} deps.loginLimiter
- * @param {() => import('./realtime.js').Realtime|null} deps.realtime
+ * @param {import('./realtime.js').Realtime} deps.realtime
  * @param {() => object} deps.serverView
  * @param {(res: import('express').Response, id: number, by: string) => void} deps.removeAccount
  * @param {(password: string) => void} deps.setDoorPassword
@@ -74,7 +76,7 @@ export function mountOps(app, deps) {
   }
 
   const {
-    db, dataDir, dbPath, accounts, metaStore, serverSettings, chat, channels, voice, calls,
+    db, dataDir, dbPath, accounts, metaStore, serverSettings, files, channels, voice, calls,
     loginLimiter, realtime, serverView, removeAccount, setDoorPassword,
   } = deps;
   const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
@@ -87,10 +89,8 @@ export function mountOps(app, deps) {
   // by whatever answers an unknown path: the same 404, byte for byte.
   router.use((req, _res, next) => (allowed(req, token) ? next() : next('router')));
 
-  const online = () => new Set(realtime()?.onlineUserIds() ?? []);
-  const idOf = (req) => Number.parseInt(req.params.id, 10);
+  const online = () => new Set(realtime.onlineUserIds());
   const noSuchUser = (res) => res.status(404).json({ error: 'no_such_user', message: 'No such account.' });
-  const everyone = () => realtime()?.broadcast({ type: 'accounts', users: accounts.list().map(publicUser) });
 
   router.get('/status', (_req, res) => {
     const nicknameOf = (id) => accounts.byId(id)?.nickname ?? null;
@@ -118,10 +118,10 @@ export function mountOps(app, deps) {
       // A count and nothing more: who is calling whom is the two of theirs.
       calls: calls.activeCount,
       storage: {
-        usedBytes: chat.usedBytes,
-        quotaBytes: chat.quotaBytes,
-        diskFreeBytes: chat.diskFreeBytes,
-        maxFileBytes: chat.maxFileBytes,
+        usedBytes: files.usedBytes,
+        quotaBytes: files.quotaBytes,
+        diskFreeBytes: files.diskFreeBytes,
+        maxFileBytes: files.maxFileBytes,
       },
       dbBytes: databaseBytes(dbPath),
     });
@@ -138,12 +138,12 @@ export function mountOps(app, deps) {
    */
   router.post('/accounts/:id/role', (req, res) => {
     const role = String(req.body?.role ?? '');
-    if (role !== 'admin' && role !== 'member') {
+    if (role !== ROLE.admin && role !== ROLE.member) {
       return res.status(400).json({ error: 'invalid_role', message: 'Role must be admin or member.' });
     }
-    const target = accounts.byId(idOf(req));
+    const target = accounts.byId(idParam(req));
     if (!target) return noSuchUser(res);
-    if (target.role === 'owner') {
+    if (target.role === ROLE.owner) {
       return res.status(403).json({
         error: 'cannot_change_owner',
         message: 'The owner keeps the role. Reset the owner key to hand the server over.',
@@ -151,16 +151,16 @@ export function mountOps(app, deps) {
     }
     const { user } = accounts.setRole(target.id, role);
     // Nobody else knows a banned account is there, so there is nobody to tell.
-    if (user.banned_at == null) realtime()?.broadcast({ type: 'user:updated', user: publicUser(user) });
+    if (user.banned_at == null) realtime.announceUser(user);
     return res.json({ ok: true, user: opsAccount(user, online()) });
   });
 
   /** Signed out everywhere, sockets included. Nothing stops them signing back in. */
   router.post('/accounts/:id/kick', (req, res) => {
-    const target = accounts.byId(idOf(req));
+    const target = accounts.byId(idParam(req));
     if (!target) return noSuchUser(res);
     accounts.endSessions(target.id);
-    realtime()?.closeUser(target.id);
+    realtime.closeUser(target.id);
     console.warn(`[ops] ${target.nickname} signed out by the host`);
     return res.json({ ok: true, user: opsAccount(target, online()) });
   });
@@ -171,13 +171,13 @@ export function mountOps(app, deps) {
    * their guessing earned: the right password now is this one.
    */
   router.post('/accounts/:id/password', async (req, res) => {
-    const target = accounts.byId(idOf(req));
+    const target = accounts.byId(idParam(req));
     if (!target) return noSuchUser(res);
     const result = await accounts.changePassword(target.id, req.body?.password);
     if (!result.ok) {
       return res.status(400).json({ error: result.error, message: 'Use at least 6 characters.' });
     }
-    realtime()?.closeUser(target.id);
+    realtime.closeUser(target.id);
     loginLimiter.clear(target.nickname);
     console.warn(`[ops] ${target.nickname}'s password reset by the host`);
     return res.json({ ok: true, user: opsAccount(accounts.byId(target.id), online()) });
@@ -189,27 +189,27 @@ export function mountOps(app, deps) {
    * the grace a dropped connection gets.
    */
   router.post('/accounts/:id/ban', (req, res) => {
-    const result = accounts.ban(idOf(req));
+    const result = accounts.ban(idParam(req));
     if (!result.ok) {
       if (result.error === 'no_such_user') return noSuchUser(res);
       return res.status(403).json({ error: result.error, message: 'The owner cannot be banned.' });
     }
     calls.leaveUser(result.user.id);
-    realtime()?.closeUser(result.user.id);
-    everyone();
+    realtime.closeUser(result.user.id);
+    realtime.broadcastAccounts();
     console.warn(`[ops] ${result.user.nickname} banned by the host`);
     return res.json({ ok: true, user: opsAccount(result.user, online()) });
   });
 
   router.post('/accounts/:id/unban', (req, res) => {
-    const result = accounts.unban(idOf(req));
+    const result = accounts.unban(idParam(req));
     if (!result.ok) return noSuchUser(res);
-    everyone();
+    realtime.broadcastAccounts();
     console.warn(`[ops] ${result.user.nickname} unbanned by the host`);
     return res.json({ ok: true, user: opsAccount(result.user, online()) });
   });
 
-  router.post('/accounts/:id/delete', (req, res) => removeAccount(res, idOf(req), 'the host'));
+  router.post('/accounts/:id/delete', (req, res) => removeAccount(res, idParam(req), 'the host'));
 
   router.post('/server', (req, res) => {
     if (typeof req.body?.name !== 'string') {
@@ -217,7 +217,7 @@ export function mountOps(app, deps) {
     }
     serverSettings.setName(req.body.name);
     const view = serverView();
-    realtime()?.broadcast({ type: 'server', server: view });
+    realtime.broadcast({ type: EVENTS.server, server: view });
     return res.json({ server: view });
   });
 
@@ -233,7 +233,7 @@ export function mountOps(app, deps) {
     }
     setDoorPassword(password ?? '');
     const view = serverView();
-    realtime()?.broadcast({ type: 'server', server: view });
+    realtime.broadcast({ type: EVENTS.server, server: view });
     console.warn(`[ops] door password ${view.passwordRequired ? 'changed' : 'removed'} by the host`);
     return res.json({ ok: true, passwordRequired: view.passwordRequired });
   });
@@ -259,7 +259,7 @@ export function mountOps(app, deps) {
     }
     const demoted = accounts.demoteOwners();
     const key = issueOwnerToken(metaStore);
-    for (const id of demoted) realtime()?.broadcast({ type: 'user:updated', user: publicUser(accounts.byId(id)) });
+    for (const id of demoted) realtime.announceUser(accounts.byId(id));
     console.warn(`[ops] owner key reset by the host; ${demoted.length} owner(s) now admin, unclaimed until the key is used`);
     return res.json({ key });
   });

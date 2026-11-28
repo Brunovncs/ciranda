@@ -6,99 +6,26 @@ import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { dirname, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createHash, randomBytes } from 'node:crypto';
 
 import {
-  Chat, Emojis, ftsPhrase, mediaTypeOf, mentionsIn, MAX_UPLOAD_BYTES,
+  Chat, ftsPhrase, mentionsIn,
 } from '../src/chat.js';
+import { Emojis } from '../src/emojis.js';
+import { FileStore, mediaTypeOf, MAX_UPLOAD_BYTES } from '../src/file-store.js';
 import { mintMediaKey, verifyMediaKey } from '../src/media-keys.js';
+import { serverEntry, startServer } from './helpers/harness.js';
 
-const here = dirname(fileURLToPath(import.meta.url));
-const serverEntry = resolve(here, '..', 'src', 'index.js');
-
-// Unique across the suite: node --test runs these files in PARALLEL.
-const FAKE_MTX_PORT = 20002;
-const HARMONY_PORT = 18085;
-const BASE = `http://127.0.0.1:${HARMONY_PORT}`;
-
-let fakeMtx;
-let child;
-let dataDir;
-let ownerKey = null;
+let harmony;
 let ownerToken;
 let memberToken;
 let textChannelId;
 let lockedChannelId;
 
-function startFakeMediaMtx() {
-  return new Promise((done) => {
-    fakeMtx = http.createServer((_req, res) => {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ itemCount: 0, pageCount: 0, items: [] }));
-    });
-    fakeMtx.listen(FAKE_MTX_PORT, '127.0.0.1', done);
-  });
-}
-
-function startHarmony(extraEnv = {}) {
-  return new Promise((done, fail) => {
-    child = spawn(process.execPath, [serverEntry], {
-      env: {
-        ...process.env,
-        HARMONY_PORT: String(HARMONY_PORT),
-        HARMONY_HOST: '127.0.0.1',
-        HARMONY_DATA_DIR: dataDir,
-        HARMONY_MEDIAMTX_API: `http://127.0.0.1:${FAKE_MTX_PORT}`,
-        HARMONY_POLL_INTERVAL_MS: '500',
-        HARMONY_SIGNALING_URL: 'http://media.test:8889',
-        ...extraEnv,
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    const timer = setTimeout(() => fail(new Error('server did not start')), 10_000);
-    let out = '';
-    child.stdout.on('data', (b) => {
-      out += b.toString();
-      const match = /^\s*│\s+([A-Za-z0-9_-]{20,})\s+│$/m.exec(out);
-      if (match) ownerKey = match[1];
-      if (out.includes('control server on')) {
-        clearTimeout(timer);
-        done();
-      }
-    });
-    child.stderr.on('data', (b) => process.stderr.write(`[server] ${b}`));
-  });
-}
-
-function stopHarmony() {
-  return new Promise((done) => {
-    if (!child || child.exitCode !== null) return done();
-    child.once('exit', () => done());
-    child.kill('SIGTERM');
-    setTimeout(() => { child.kill('SIGKILL'); done(); }, 4000).unref();
-  });
-}
-
-const api = async (path, { method = 'GET', body, token, raw, contentType } = {}) => {
-  const res = await fetch(`${BASE}${path}`, {
-    method,
-    headers: {
-      ...(body ? { 'Content-Type': 'application/json' } : {}),
-      ...(raw ? { 'Content-Type': contentType } : {}),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    ...(body ? { body: JSON.stringify(body) } : {}),
-    ...(raw ? { body: raw } : {}),
-  });
-  const text = await res.text();
-  let json = null;
-  try { json = JSON.parse(text); } catch { /* binary or empty */ }
-  return { status: res.status, body: json, text, headers: res.headers };
-};
+const api = (path, options) => harmony.api(path, options);
 
 /** A tiny but genuinely valid PNG. */
 const PNG = Buffer.from(
@@ -110,12 +37,10 @@ before(async () => {
   // A dot-folder on purpose, as a data directory under ~/.something would be:
   // Express 5's sendFile refuses any path with one in it unless told not to,
   // and every download below would be a 404.
-  dataDir = mkdtempSync(resolve(tmpdir(), '.harmony-chat-'));
-  await startFakeMediaMtx();
-  await startHarmony();
+  harmony = await startServer({ prefix: '.harmony-chat-' });
 
   ownerToken = (await api('/api/accounts/register', {
-    method: 'POST', body: { nickname: 'boss', password: 'hunter22', ownerKey },
+    method: 'POST', body: { nickname: 'boss', password: 'hunter22', ownerKey: harmony.ownerKey },
   })).body.token;
   memberToken = (await api('/api/accounts/register', {
     method: 'POST', body: { nickname: 'member', password: 'hunter22' },
@@ -132,9 +57,7 @@ before(async () => {
 });
 
 after(async () => {
-  await stopHarmony();
-  await new Promise((done) => fakeMtx.close(done));
-  rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  await harmony?.stop();
 });
 
 // ---------------------------------------------------------------------------
@@ -260,7 +183,7 @@ describe('uploads', () => {
   });
 
   it('serves the file back with its stored type and nosniff', async () => {
-    const res = await fetch(`${BASE}/api/uploads/${hash}`, {
+    const res = await fetch(`${harmony.base}/api/uploads/${hash}`, {
       headers: { Authorization: `Bearer ${memberToken}` },
     });
     assert.equal(res.status, 200);
@@ -271,7 +194,7 @@ describe('uploads', () => {
   });
 
   it('refuses an unauthenticated download', async () => {
-    const res = await fetch(`${BASE}/api/uploads/${hash}`);
+    const res = await fetch(`${harmony.base}/api/uploads/${hash}`);
     assert.equal(res.status, 401);
   });
 
@@ -285,7 +208,7 @@ describe('uploads', () => {
     assert.equal(issued.status, 200);
     assert.match(issued.body.key, /^m1\./);
 
-    const res = await fetch(`${BASE}/api/media/${hash}?k=${encodeURIComponent(issued.body.key)}`);
+    const res = await fetch(`${harmony.base}/api/media/${hash}?k=${encodeURIComponent(issued.body.key)}`);
     assert.equal(res.status, 200);
     assert.equal(res.headers.get('content-type'), 'image/png');
     assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
@@ -295,9 +218,9 @@ describe('uploads', () => {
   });
 
   it('refuses a media download with no key or a forged one', async () => {
-    assert.equal((await fetch(`${BASE}/api/media/${hash}`)).status, 401);
+    assert.equal((await fetch(`${harmony.base}/api/media/${hash}`)).status, 401);
     const forged = mintMediaKey('not the server secret', 1);
-    assert.equal((await fetch(`${BASE}/api/media/${hash}?k=${forged}`)).status, 401);
+    assert.equal((await fetch(`${harmony.base}/api/media/${hash}?k=${forged}`)).status, 401);
   });
 
   it('refuses a media key without a login', async () => {
@@ -309,7 +232,7 @@ describe('uploads', () => {
       method: 'POST', body: { nickname: 'linker', password: 'hunter22' },
     });
     const key = (await api('/api/media-key', { token: reg.body.token })).body.key;
-    const url = `${BASE}/api/media/${hash}?k=${encodeURIComponent(key)}`;
+    const url = `${harmony.base}/api/media/${hash}?k=${encodeURIComponent(key)}`;
     assert.equal((await fetch(url)).status, 200);
 
     const changed = await api('/api/accounts/password', {
@@ -364,7 +287,7 @@ describe('uploads', () => {
  */
 function announceUpload(token, length) {
   return new Promise((done, fail) => {
-    const req = http.request(`${BASE}/api/uploads`, {
+    const req = http.request(`${harmony.base}/api/uploads`, {
       method: 'POST',
       headers: { 'Content-Type': 'image/png', 'Content-Length': String(length), Authorization: `Bearer ${token}` },
     });
@@ -397,9 +320,9 @@ describe('uploads arriving as a stream', () => {
     assert.equal(res.body.bytes, bytes.length);
     assert.equal(res.body.deduplicated, false);
 
-    const back = await fetch(`${BASE}/api/uploads/${res.body.hash}`, { headers: { Authorization: `Bearer ${token}` } });
+    const back = await fetch(`${harmony.base}/api/uploads/${res.body.hash}`, { headers: { Authorization: `Bearer ${token}` } });
     assert.deepEqual(Buffer.from(await back.arrayBuffer()), bytes);
-    assert.deepEqual(readdirSync(resolve(dataDir, 'uploads', 'incoming')), [], 'nothing left half-arrived');
+    assert.deepEqual(readdirSync(resolve(harmony.dataDir, 'uploads', 'incoming')), [], 'nothing left half-arrived');
   });
 
   it('refuses a body announced over the cap before reading any of it', async () => {
@@ -428,15 +351,15 @@ describe('uploads arriving as a stream', () => {
   });
 });
 
-describe('Chat.receive', () => {
+describe('FileStore.receive', () => {
   let dir;
   let db;
-  let chat;
+  let files;
   before(async () => {
     const { openDatabase } = await import('../src/db.js');
     dir = mkdtempSync(resolve(tmpdir(), 'harmony-receive-'));
     db = openDatabase({ dataDir: dir });
-    chat = new Chat(db, { dataDir: dir, maxDiskBytes: 64 * 1024 * 1024 });
+    files = new FileStore(db, { dataDir: dir, maxDiskBytes: 64 * 1024 * 1024 });
   });
   after(() => {
     db.close();
@@ -452,18 +375,18 @@ describe('Chat.receive', () => {
     const source = new Readable({
       read() { sent += 1; this.push(sent > 40 ? null : chunk); },
     });
-    const result = await chat.receive(source, 'image/png');
+    const result = await files.receive(source, 'image/png');
     assert.deepEqual(result, { ok: false, error: 'file_too_large' });
     assert.ok(sent < 40, 'refused when it got there, not after reading the lot');
     assert.equal(source.destroyed, false, 'the request still has an answer to carry');
     assert.deepEqual(incoming(), []);
-    assert.equal(chat.usedBytes, 0);
+    assert.equal(files.usedBytes, 0);
   });
 
   it('gives up on a sender that went away', async () => {
     const { PassThrough } = await import('node:stream');
     const source = new PassThrough();
-    const pending = chat.receive(source, 'image/png');
+    const pending = files.receive(source, 'image/png');
     source.write(Buffer.alloc(1000, 1));
     setImmediate(() => source.destroy(new Error('aborted')));
     assert.deepEqual(await pending, { ok: false, error: 'aborted' });
@@ -472,12 +395,12 @@ describe('Chat.receive', () => {
 
   it('keeps the quota total itself, matching the table', async () => {
     const { Readable } = await import('node:stream');
-    const one = await chat.receive(Readable.from([Buffer.from('first file')]), 'text/plain');
-    const two = chat.store(Buffer.from('second, stored whole'), 'text/plain');
-    const again = await chat.receive(Readable.from([Buffer.from('first file')]), 'text/plain');
+    const one = await files.receive(Readable.from([Buffer.from('first file')]), 'text/plain');
+    const two = files.store(Buffer.from('second, stored whole'), 'text/plain');
+    const again = await files.receive(Readable.from([Buffer.from('first file')]), 'text/plain');
     assert.equal(one.ok && two.ok && again.deduplicated, true);
     const sum = db.prepare('SELECT SUM(bytes) AS n FROM uploads').get().n;
-    assert.equal(chat.usedBytes, sum);
+    assert.equal(files.usedBytes, sum);
     assert.equal(sum, 'first file'.length + 'second, stored whole'.length);
   });
 
@@ -485,13 +408,13 @@ describe('Chat.receive', () => {
     const { PassThrough, Readable } = await import('node:stream');
     // 64 MB of room, and an upload that doesn't say its size holds the 25 MB cap.
     const [a, b] = [new PassThrough(), new PassThrough()];
-    const arriving = [chat.receive(a, 'image/png'), chat.receive(b, 'image/png')];
-    const third = await chat.receive(Readable.from([Buffer.from('no room yet')]), 'text/plain');
+    const arriving = [files.receive(a, 'image/png'), files.receive(b, 'image/png')];
+    const third = await files.receive(Readable.from([Buffer.from('no room yet')]), 'text/plain');
     assert.deepEqual(third, { ok: false, error: 'server_full' });
     a.end(Buffer.from('small after all'));
     b.end(Buffer.from('this one too'));
     assert.ok((await Promise.all(arriving)).every((r) => r.ok));
-    const fourth = await chat.receive(Readable.from([Buffer.from('room again')]), 'text/plain');
+    const fourth = await files.receive(Readable.from([Buffer.from('room again')]), 'text/plain');
     assert.equal(fourth.ok, true);
   });
 });
@@ -1216,8 +1139,7 @@ describe('mentions on a message', () => {
 describe('the disk quota', () => {
   it('refuses an upload that would exceed it', async () => {
     // Restart with a quota smaller than the file we are about to send.
-    await stopHarmony();
-    await startHarmony({ HARMONY_MAX_DISK_BYTES: '100' });
+    await harmony.restart({ env: { HARMONY_MAX_DISK_BYTES: '100' } });
 
     const token = (await api('/api/accounts/login', {
       method: 'POST', body: { nickname: 'member', password: 'hunter22' },
@@ -1276,7 +1198,7 @@ describe('requests that used to take the server down or around a rule', () => {
     });
     assert.equal(res.status, 500);
     assert.deepEqual(res.body, { error: 'server_error' }, 'JSON, and nothing about the stack');
-    assert.equal(child.exitCode, null);
+    assert.equal(harmony.child.exitCode, null);
     assert.equal((await api('/api/health')).status, 200);
   });
 
@@ -1288,10 +1210,10 @@ describe('requests that used to take the server down or around a rule', () => {
       const second = spawn(process.execPath, [serverEntry], {
         env: {
           ...process.env,
-          HARMONY_PORT: String(HARMONY_PORT),
+          HARMONY_PORT: String(harmony.port),
           HARMONY_HOST: '127.0.0.1',
           HARMONY_DATA_DIR: elsewhere,
-          HARMONY_MEDIAMTX_API: `http://127.0.0.1:${FAKE_MTX_PORT}`,
+          HARMONY_MEDIAMTX_API: harmony.mtx.url,
         },
         stdio: ['ignore', 'pipe', 'pipe'],
       });
@@ -1312,7 +1234,7 @@ describe('requests that used to take the server down or around a rule', () => {
   it('hangs up on a websocket upgrade whose URL will not parse, and stays up', async () => {
     const net = await import('node:net');
     await new Promise((done) => {
-      const socket = net.connect(HARMONY_PORT, '127.0.0.1', () => {
+      const socket = net.connect(harmony.port, '127.0.0.1', () => {
         socket.write('GET http://[ HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
           + 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n');
       });
@@ -1336,7 +1258,25 @@ describe('requests that used to take the server down or around a rule', () => {
       method: 'POST', body: { pinned: true }, token: memberToken,
     });
     assert.equal(res.status, 404);
-    assert.equal(res.body.message, undefined, 'nothing of the message comes back');
+    assert.equal(res.body.error, 'no_such_message');
+    // `message` on a refusal is the words for it, never the chat message.
+    assert.equal(typeof res.body.message, 'string', 'nothing of the message comes back');
+  });
+
+  it('refuses to delete a message in a channel you may not read, even as its writer', async () => {
+    const channel = (await api('/api/channels', {
+      method: 'POST', body: { kind: 'text', name: 'locked-later' }, token: ownerToken,
+    })).body.channel;
+    const posted = await api(`/api/channels/${channel.id}/messages`, {
+      method: 'POST', body: { body: 'mine, before the lock' }, token: memberToken,
+    });
+    await api(`/api/channels/${channel.id}`, { method: 'POST', body: { password: 'letmein' }, token: ownerToken });
+
+    const res = await api(`/api/messages/${posted.body.message.id}/delete`, { method: 'POST', token: memberToken });
+    assert.equal(res.status, 404);
+    assert.equal(res.body.error, 'no_such_message', 'the same answer as a message that is not there');
+    const left = await api(`/api/channels/${channel.id}/messages`, { token: ownerToken });
+    assert.ok(left.body.messages.some((m) => m.id === posted.body.message.id), 'and it is still there');
   });
 
   it('can still post anywhere after deleting the channel with the newest messages', async () => {

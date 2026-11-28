@@ -14,6 +14,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 
 import { hashPassword, verifyPassword } from './accounts.js';
+import { transaction } from './db.js';
 
 
 /** Media kinds a member can publish, and the letter each takes in a path. */
@@ -270,6 +271,8 @@ export class Channels {
         'SELECT 1 AS ok FROM channel_grants WHERE channel_id = ? AND user_id = ?',
       ),
       clearGrants: db.prepare('DELETE FROM channel_grants WHERE channel_id = ?'),
+      grantees: db.prepare('SELECT user_id FROM channel_grants WHERE channel_id = ?'),
+      grantedTo: db.prepare('SELECT channel_id FROM channel_grants WHERE user_id = ?'),
     };
   }
 
@@ -323,16 +326,11 @@ export class Channels {
   /** Delete a channel and its messages, all in one transaction. */
   remove(id) {
     if (!this.get(id)) return { ok: false, error: 'no_such_channel' };
-    this.#db.exec('BEGIN');
-    try {
+    transaction(this.#db, () => {
       this.#q.releaseAttachments.run(id, id);
       this.#q.dropMessageFts.run(id);
       this.#q.remove.run(id);
-      this.#db.exec('COMMIT');
-    } catch (err) {
-      this.#db.exec('ROLLBACK');
-      throw err;
-    }
+    });
     return { ok: true };
   }
 
@@ -402,8 +400,7 @@ export class Channels {
       }
     }
 
-    this.#db.exec('BEGIN');
-    try {
+    transaction(this.#db, () => {
       if (groupOrder) groupOrder.forEach((id, i) => this.#q.setGroupPosition.run(i, id));
       moves.forEach((move, i) => {
         const groupId = move.groupId == null ? null : Number(move.groupId);
@@ -412,11 +409,7 @@ export class Channels {
         // and no way for the two to disagree.
         this.#q.setGroup.run(groupId, i, Number(move.id));
       });
-      this.#db.exec('COMMIT');
-    } catch (err) {
-      this.#db.exec('ROLLBACK');
-      throw err;
-    }
+    });
     return { ok: true, channels: this.list(), groups: this.groups() };
   }
 
@@ -434,14 +427,9 @@ export class Channels {
     if (wanted.length !== existing.length || wanted.some((id) => !existing.includes(id))) {
       return { ok: false, error: 'bad_order' };
     }
-    this.#db.exec('BEGIN');
-    try {
+    transaction(this.#db, () => {
       wanted.forEach((id, index) => this.#q.setPosition.run(index, id));
-      this.#db.exec('COMMIT');
-    } catch (err) {
-      this.#db.exec('ROLLBACK');
-      throw err;
-    }
+    });
     return { ok: true, channels: this.list() };
   }
 
@@ -464,6 +452,34 @@ export class Channels {
 
   hasGrant(channelId, userId) {
     return Boolean(this.#q.hasGrant.get(channelId, userId));
+  }
+
+  /** Everybody holding a grant to this channel, by user id. */
+  grantees(channelId) {
+    return new Set(this.#q.grantees.all(channelId).map((r) => r.user_id));
+  }
+
+  /**
+   * Who may read a channel, for a push about it: null for everybody (no
+   * password), or the set of grantees. One query per push rather than one
+   * per connected socket, which is what asking hasGrant inside a broadcast's
+   * filter came to.
+   *
+   * @param {object} channel  the row, already loaded by whoever asks
+   * @returns {Set<number>|null}
+   */
+  readers(channel) {
+    return channel.password_hash ? this.grantees(channel.id) : null;
+  }
+
+  /** Whether one person may read a channel (its row, already loaded): no password, or a grant. */
+  mayRead(channel, userId) {
+    return !channel.password_hash || this.hasGrant(channel.id, userId);
+  }
+
+  /** Every channel this person holds a grant to, by id: one query for a whole channel list. */
+  grantedTo(userId) {
+    return new Set(this.#q.grantedTo.all(userId).map((r) => r.channel_id));
   }
 
   /** Let somebody in without asking them for the password. */

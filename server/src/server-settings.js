@@ -119,7 +119,7 @@ export class ServerSettings {
 
   /**
    * The largest one file may be, or null when nobody has said: the default,
-   * which is chat.js's to know. The range is the caller's to check, as the
+   * which is file-store.js's to know. The range is the caller's to check, as the
    * picture's hash is.
    */
   get maxFileBytes() {

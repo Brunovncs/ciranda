@@ -5,139 +5,24 @@
 
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import http from 'node:http';
-import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { dirname, resolve } from 'node:path';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 
-const here = dirname(fileURLToPath(import.meta.url));
-const serverEntry = resolve(here, '..', 'src', 'index.js');
+import { startServer } from './helpers/harness.js';
 
-// Unique across the suite: node --test runs these files in PARALLEL.
-const FAKE_MTX_PORT = 20012;
-const HARMONY_PORT = 18096;
-const BASE = `http://127.0.0.1:${HARMONY_PORT}`;
-const WS_URL = `ws://127.0.0.1:${HARMONY_PORT}/ws`;
-
-let fakeMtx;
-let child;
-let dataDir;
-let ownerKey = null;
+let harmony;
 let ownerToken;
 let memberToken;
 let thirdToken;
 let voiceChannelId;
-function startFakeMediaMtx() {
-  return new Promise((done) => {
-    fakeMtx = http.createServer((_req, res) => {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ itemCount: 0, pageCount: 0, items: [] }));
-    });
-    fakeMtx.listen(FAKE_MTX_PORT, '127.0.0.1', done);
-  });
-}
 
-function startHarmony() {
-  return new Promise((done, fail) => {
-    child = spawn(process.execPath, [serverEntry], {
-      env: {
-        ...process.env,
-        HARMONY_PORT: String(HARMONY_PORT),
-        HARMONY_HOST: '127.0.0.1',
-        HARMONY_DATA_DIR: dataDir,
-        HARMONY_MEDIAMTX_API: `http://127.0.0.1:${FAKE_MTX_PORT}`,
-        HARMONY_POLL_INTERVAL_MS: '500',
-        HARMONY_SIGNALING_URL: 'http://media.test:8889',
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    const timer = setTimeout(() => fail(new Error('server did not start')), 10_000);
-    let out = '';
-    child.stdout.on('data', (b) => {
-      out += b.toString();
-      const match = /^\s*│\s+([A-Za-z0-9_-]{20,})\s+│$/m.exec(out);
-      if (match) ownerKey = match[1];
-      if (out.includes('control server on')) {
-        clearTimeout(timer);
-        done();
-      }
-    });
-    child.stderr.on('data', (b) => process.stderr.write(`[server] ${b}`));
-  });
-}
-
-const api = async (path, { method = 'GET', body, token, raw, contentType } = {}) => {
-  const res = await fetch(`${BASE}${path}`, {
-    method,
-    headers: {
-      ...(body ? { 'Content-Type': 'application/json' } : {}),
-      ...(raw ? { 'Content-Type': contentType } : {}),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    ...(body ? { body: JSON.stringify(body) } : {}),
-    ...(raw ? { body: raw } : {}),
-  });
-  let json = null;
-  try { json = await res.json(); } catch { /* empty */ }
-  return { status: res.status, body: json };
-};
-
-function connect(token) {
-  const ws = new WebSocket(WS_URL);
-  const inbox = [];
-  const waiters = [];
-  ws.addEventListener('message', (event) => {
-    const msg = JSON.parse(event.data);
-    inbox.push(msg);
-    for (let i = waiters.length - 1; i >= 0; i -= 1) {
-      if (waiters[i].match(msg)) {
-        waiters[i].resolve(msg);
-        waiters.splice(i, 1);
-      }
-    }
-  });
-
-  const client = {
-    ws,
-    next(match, { timeoutMs = 5000 } = {}) {
-      const found = inbox.find(match);
-      if (found) return Promise.resolve(found);
-      return new Promise((done, fail) => {
-        const timer = setTimeout(
-          () => fail(new Error(`timed out; saw ${JSON.stringify(inbox.map((m) => m.type))}`)),
-          timeoutMs,
-        );
-        waiters.push({ match, resolve: (m) => { clearTimeout(timer); done(m); } });
-      });
-    },
-    async request(payload) {
-      const rid = Math.random().toString(36).slice(2);
-      ws.send(JSON.stringify({ ...payload, rid }));
-      return client.next((m) => m.rid === rid);
-    },
-    async hello() {
-      if (ws.readyState !== WebSocket.OPEN) {
-        await new Promise((done, fail) => {
-          ws.addEventListener('open', done, { once: true });
-          ws.addEventListener('close', () => fail(new Error('closed')), { once: true });
-        });
-      }
-      return client.request({ type: 'hello', token });
-    },
-  };
-  return client;
-}
+const api = (path, options) => harmony.api(path, options);
+const connect = (token) => harmony.connect(token);
 
 before(async () => {
-  dataDir = mkdtempSync(resolve(tmpdir(), 'harmony-ink-'));
-  await startFakeMediaMtx();
-  await startHarmony();
+  harmony = await startServer({ prefix: 'harmony-ink-' });
   const register = async (nickname, extra = {}) => (await api('/api/accounts/register', {
     method: 'POST', body: { nickname, password: 'hunter22', ...extra },
   })).body.token;
-  ownerToken = await register('boss', { ownerKey });
+  ownerToken = await register('boss', { ownerKey: harmony.ownerKey });
   memberToken = await register('member');
   thirdToken = await register('third');
   voiceChannelId = (await api('/api/channels', { token: ownerToken }))
@@ -145,14 +30,7 @@ before(async () => {
 });
 
 after(async () => {
-  await new Promise((done) => {
-    if (!child || child.exitCode !== null) return done();
-    child.once('exit', done);
-    child.kill('SIGTERM');
-    setTimeout(() => { child.kill('SIGKILL'); done(); }, 4000).unref();
-  });
-  await new Promise((done) => fakeMtx.close(done));
-  rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  await harmony?.stop();
 });
 
 // ---------------------------------------------------------------------------

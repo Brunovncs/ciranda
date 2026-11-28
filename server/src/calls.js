@@ -17,6 +17,7 @@
 // the conversation as a plain line, because that is all it is.
 
 import { VoiceRooms } from './channels.js';
+import { EVENTS } from './types.js';
 
 /** How long a call rings before it counts as missed. */
 export const RING_MS = 45_000;
@@ -196,16 +197,16 @@ export class Calls {
       console.warn(`[calls] could not record the call in conversation ${conversationId}: ${err.message}`);
     }
     this.#notify([call.callerId, call.calleeId], {
-      type: 'call:state',
+      type: EVENTS.callState,
       call: { ...publicCall(call), state: 'ended', outcome: meta.outcome },
     });
     this.#notify([call.callerId, call.calleeId], {
-      type: 'call:roster', conversationId, roster: [],
+      type: EVENTS.callRoster, conversationId, roster: [],
     });
   }
 
   #announce(call) {
-    this.#notify([call.callerId, call.calleeId], { type: 'call:state', call: publicCall(call) });
+    this.#notify([call.callerId, call.calleeId], { type: EVENTS.callState, call: publicCall(call) });
   }
 
   /** Push the media roster of a call to its two people, and nobody else. */
@@ -213,7 +214,7 @@ export class Calls {
     const call = this.get(conversationId);
     if (!call) return;
     this.#notify([call.callerId, call.calleeId], {
-      type: 'call:roster',
+      type: EVENTS.callRoster,
       conversationId: call.conversationId,
       roster: this.voice.roster(call.conversationId),
     });

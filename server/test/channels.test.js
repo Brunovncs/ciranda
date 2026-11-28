@@ -5,114 +5,24 @@
 
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import http from 'node:http';
-import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { dirname, resolve } from 'node:path';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import WebSocket from 'ws';
+import { startServer } from './helpers/harness.js';
 
 import { normalizeName, normalizeUsername, normalizePath } from '../src/rooms.js';
 import { normalizeNickname } from '../src/accounts.js';
 import { parseChannelPath, channelPath } from '../src/channels.js';
 
-const here = dirname(fileURLToPath(import.meta.url));
-const serverEntry = resolve(here, '..', 'src', 'index.js');
-
-// Unique across the suite: node --test runs these files in PARALLEL.
-const FAKE_MTX_PORT = 20000;
-const HARMONY_PORT = 18083;
-const BASE = `http://127.0.0.1:${HARMONY_PORT}`;
-
-let fakeMtx;
-let child;
-let dataDir;
-
-function startFakeMediaMtx() {
-  return new Promise((done) => {
-    fakeMtx = http.createServer((req, res) => {
-      if (req.url.startsWith('/v3/paths/list')) {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ itemCount: 0, pageCount: 0, items: [] }));
-        return;
-      }
-      if (req.url.startsWith('/v3/webrtcsessions/list')) {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ itemCount: 0, pageCount: 0, items: [] }));
-        return;
-      }
-      res.writeHead(404).end();
-    });
-    fakeMtx.listen(FAKE_MTX_PORT, '127.0.0.1', done);
-  });
-}
-
-function startHarmony(extraEnv = {}) {
-  return new Promise((done, fail) => {
-    child = spawn(process.execPath, [serverEntry], {
-      env: {
-        ...process.env,
-        HARMONY_PORT: String(HARMONY_PORT),
-        HARMONY_HOST: '127.0.0.1',
-        HARMONY_DATA_DIR: dataDir,
-        HARMONY_MEDIAMTX_API: `http://127.0.0.1:${FAKE_MTX_PORT}`,
-        HARMONY_POLL_INTERVAL_MS: '200',
-        HARMONY_SIGNALING_URL: 'http://media.test:8889',
-        ...extraEnv,
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    const timer = setTimeout(() => fail(new Error('server did not start')), 10_000);
-    let out = '';
-    child.stdout.on('data', (b) => {
-      out += b.toString();
-      const match = /^\s*\u2502\s+([A-Za-z0-9_-]{20,})\s+\u2502$/m.exec(out);
-      if (match) ownerKey = match[1];
-      if (out.includes('control server on')) {
-        clearTimeout(timer);
-        done();
-      }
-    });
-    child.stderr.on('data', (b) => process.stderr.write(`[server] ${b}`));
-  });
-}
-
-function stopHarmony() {
-  return new Promise((done) => {
-    if (!child || child.exitCode !== null) return done();
-    child.once('exit', () => done());
-    child.kill('SIGTERM');
-    setTimeout(() => { child.kill('SIGKILL'); done(); }, 4000).unref();
-  });
-}
-
-const api = async (path, { method = 'GET', body, token } = {}) => {
-  const res = await fetch(`${BASE}${path}`, {
-    method,
-    headers: {
-      ...(body ? { 'Content-Type': 'application/json' } : {}),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    ...(body ? { body: JSON.stringify(body) } : {}),
-  });
-  let json = null;
-  try { json = await res.json(); } catch { /* 204 */ }
-  return { status: res.status, body: json };
-};
+let harmony;
+const api = (path, options) => harmony.api(path, options);
 
 let adminToken;
 let memberToken;
-let ownerKey = null;
 
 before(async () => {
-  dataDir = mkdtempSync(resolve(tmpdir(), 'harmony-chan-'));
-  await startFakeMediaMtx();
-  await startHarmony();
+  harmony = await startServer({ prefix: 'harmony-chan-' });
 
   // boss claims ownership with the key the server printed at first start.
   const owner = await api('/api/accounts/register', {
-    method: 'POST', body: { nickname: 'boss', password: 'hunter22', ownerKey },
+    method: 'POST', body: { nickname: 'boss', password: 'hunter22', ownerKey: harmony.ownerKey },
   });
   assert.equal(owner.body.ownerClaimed, true, 'test setup needs a real owner');
   adminToken = owner.body.token;
@@ -124,9 +34,7 @@ before(async () => {
 });
 
 after(async () => {
-  await stopHarmony();
-  await new Promise((done) => fakeMtx.close(done));
-  rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  await harmony?.stop();
 });
 
 // ---------------------------------------------------------------------------
@@ -502,20 +410,9 @@ describe('the username namespace cannot reach channels', () => {
 
 /** A socket that has said hello, kept open: closing it is leaving voice. */
 async function connect(token) {
-  const ws = new WebSocket(`ws://127.0.0.1:${HARMONY_PORT}/ws`);
-  const replies = new Map();
-  ws.on('message', (data) => {
-    const msg = JSON.parse(String(data));
-    replies.get(msg.rid)?.(msg);
-  });
-  await new Promise((done, fail) => { ws.once('open', done); ws.once('error', fail); });
-  const ask = (body) => new Promise((done) => {
-    const rid = Math.random().toString(36).slice(2);
-    replies.set(rid, done);
-    ws.send(JSON.stringify({ ...body, rid }));
-  });
-  assert.equal((await ask({ type: 'hello', token })).type, 'hello-ok');
-  return { ask, close: () => ws.close() };
+  const client = harmony.connect(token);
+  assert.equal((await client.hello()).type, 'hello-ok');
+  return { ask: (body) => client.request(body), close: () => client.close() };
 }
 
 const publish = (path, token) => api('/mediamtx/auth', {

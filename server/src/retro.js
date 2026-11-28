@@ -33,22 +33,32 @@ export function yearInReview(db, { year, tzMinutes, userId, now = Date.now() }) 
   const known = (id) => people.has(id);
 
   // --------------------------------------------------------------- messages
-  const messages = all(
-    'SELECT m.id, m.user_id AS userId, m.channel_id AS channelId, m.created_at AS at, m.body '
-    + 'FROM messages m WHERE m.created_at >= ? AND m.created_at < ?',
-    from, to,
-  ).filter((m) => known(m.userId));
+  /*
+   * Counted by SQLite, not here. This used to read every message of the year,
+   * bodies and all, to count them in a Map: a year of a busy server held in
+   * memory for one request. Each count is a GROUP BY now, over the
+   * created_at index, and the one body anybody sees -- your first message --
+   * is the only one read. Ties come out in the order the messages were
+   * written (MIN(id)), as the Map's first-seen order had them.
+   */
+  const params = { from, to, off, me: userId };
+  const bind = (sql) => Object.fromEntries(Object.entries(params).filter(([k]) => sql.includes(`:${k}`)));
+  const inYear = 'FROM messages m JOIN users u ON u.id = m.user_id '
+    + 'WHERE u.banned_at IS NULL AND m.created_at >= :from AND m.created_at < :to';
+  const hourSql = `((m.created_at + :off) % ${DAY} + ${DAY}) % ${DAY} / ${HOUR}`;
+  /** COUNT(*) by `key`, biggest first, as a Map (whose order ranked() keeps for ties). */
+  const counted = (key, where = '') => {
+    const sql = `SELECT ${key} AS k, COUNT(*) AS n ${inYear} ${where} GROUP BY k ORDER BY n DESC, MIN(m.id)`;
+    return new Map(db.prepare(sql).all(bind(sql)).map((r) => [r.k, r.n]));
+  };
 
-  const byUser = count(messages, (m) => m.userId);
-  const byChannel = count(messages, (m) => m.channelId);
-  const byDay = count(messages, (m) => dayOf(m.at, off));
-  const night = messages.filter((m) => {
-    const h = hourOf(m.at, off);
-    return h >= NIGHT[0] && h < NIGHT[1];
-  });
-  const nightByUser = count(night, (m) => m.userId);
+  const byUser = counted('m.user_id');
+  const byChannel = counted('m.channel_id');
+  const byDay = counted(`date((m.created_at + :off) / 1000, 'unixepoch')`);
+  const nightByUser = counted('m.user_id', `AND ${hourSql} >= ${NIGHT[0]} AND ${hourSql} < ${NIGHT[1]}`);
   const byHour = new Array(24).fill(0);
-  for (const m of messages) byHour[hourOf(m.at, off)] += 1;
+  for (const [hour, n] of counted(hourSql)) byHour[hour] = n;
+  const messageCount = [...byUser.values()].reduce((x, y) => x + y, 0);
 
   const channelNames = new Map(all('SELECT id, name FROM channels').map((c) => [c.id, c.name]));
   const chatters = ranked(byUser);
@@ -56,11 +66,15 @@ export function yearInReview(db, { year, tzMinutes, userId, now = Date.now() }) 
   const busiestDay = ranked(byDay)[0];
 
   // --------------------------------------------------------------- reactions
-  const reactions = all(
-    'SELECT r.user_id AS userId, r.emoji FROM message_reactions r WHERE r.created_at >= ? AND r.created_at < ?',
-    from, to,
-  ).filter((r) => known(r.userId));
-  const topReactions = ranked(count(reactions, (r) => r.emoji)).slice(0, TOP).map(([emoji, n]) => ({ emoji, n }));
+  const reactionsIn = 'FROM message_reactions r JOIN users u ON u.id = r.user_id '
+    + 'WHERE u.banned_at IS NULL AND r.created_at >= :from AND r.created_at < :to';
+  const reactionCounts = (where = '') => {
+    const sql = `SELECT r.emoji AS k, COUNT(*) AS n ${reactionsIn} ${where} GROUP BY k ORDER BY n DESC, MIN(r.rowid)`;
+    return new Map(db.prepare(sql).all(bind(sql)).map((r) => [r.k, r.n]));
+  };
+  const byEmoji = reactionCounts();
+  const reactionCount = [...byEmoji.values()].reduce((x, y) => x + y, 0);
+  const topReactions = ranked(byEmoji).slice(0, TOP).map(([emoji, n]) => ({ emoji, n }));
 
   // --------------------------------------------------------------- voice
   const sessions = all(
@@ -115,11 +129,12 @@ export function yearInReview(db, { year, tzMinutes, userId, now = Date.now() }) 
   };
 
   // --------------------------------------------------------------- yours
-  const mine = messages.filter((m) => m.userId === userId);
   const myRank = chatters.findIndex(([id]) => id === userId);
-  const myChannel = ranked(count(mine, (m) => m.channelId)).find(([id]) => channelNames.has(id));
-  const first = mine.reduce((a, m) => (!a || m.at < a.at ? m : a), null);
-  const myReaction = ranked(count(reactions.filter((r) => r.userId === userId), (r) => r.emoji))[0];
+  const myChannel = ranked(counted('m.channel_id', 'AND m.user_id = :me')).find(([id]) => channelNames.has(id));
+  const firstSql = `SELECT m.created_at AS at, m.channel_id AS channelId, m.body ${inYear} AND m.user_id = :me `
+    + 'ORDER BY m.created_at, m.id LIMIT 1';
+  const first = db.prepare(firstSql).get(bind(firstSql));
+  const myReaction = ranked(reactionCounts('AND r.user_id = :me'))[0];
   const myGames = ranked(sum(plays.filter((s) => s.userId === userId), (s) => s.name, (s) => s.b - s.a));
   const myPartner = pairs
     .filter((p) => p.a === userId || p.b === userId)
@@ -129,7 +144,7 @@ export function yearInReview(db, { year, tzMinutes, userId, now = Date.now() }) 
     year,
     since,
     server: {
-      messages: messages.length,
+      messages: messageCount,
       writers: byUser.size,
       topChatters: chatters.slice(0, TOP).map(([id, n]) => ({ userId: id, n })),
       busiestChannel: busiestChannel ? { channelId: busiestChannel[0], name: channelNames.get(busiestChannel[0]), n: busiestChannel[1] } : null,
@@ -137,7 +152,7 @@ export function yearInReview(db, { year, tzMinutes, userId, now = Date.now() }) 
       byHour,
       nightOwl: ranked(nightByUser)[0] ? { userId: ranked(nightByUser)[0][0], n: ranked(nightByUser)[0][1] } : null,
       topReactions,
-      reactions: reactions.length,
+      reactions: reactionCount,
       voiceMs,
       topTalkers: ranked(voiceByUser).slice(0, TOP).map(([id, ms]) => ({ userId: id, ms })),
       topPair: pairs[0] ?? null,
@@ -149,7 +164,7 @@ export function yearInReview(db, { year, tzMinutes, userId, now = Date.now() }) 
       topDj: djs[0] ? { nickname: djs[0][0], n: djs[0][1] } : null,
     },
     me: {
-      messages: mine.length,
+      messages: byUser.get(userId) ?? 0,
       rank: myRank >= 0 ? myRank + 1 : null,
       topChannel: myChannel ? { channelId: myChannel[0], name: channelNames.get(myChannel[0]), n: myChannel[1] } : null,
       firstMessage: first ? { at: first.at, channelId: first.channelId, body: excerpt(first.body) } : null,
@@ -180,14 +195,6 @@ function sum(rows, key, value) {
 /** A map's entries, biggest first; ties keep their first-seen order. */
 function ranked(map) {
   return [...map].sort((x, y) => y[1] - x[1]);
-}
-
-function hourOf(at, off) {
-  return Math.floor((((at + off) % DAY) + DAY) % DAY / HOUR);
-}
-
-function dayOf(at, off) {
-  return new Date(at + off).toISOString().slice(0, 10);
 }
 
 function excerpt(body) {
