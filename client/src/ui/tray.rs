@@ -6,9 +6,11 @@
 
 use super::server::ServerView;
 use crate::core::settings::HotkeyAction;
+use crate::instance::Instance;
 use crate::media::call::Call;
 use crate::prefs::{prefs, set_prefs};
-use crate::tray::{Event, InCall, Instance, Look, Menu, Thumbs, Tray};
+use crate::taskbar::{self, Thumbs};
+use crate::tray::{Event, InCall, Look, Menu, Tray};
 use gpui::{AnyWindowHandle, App, Entity, Global, Subscription, WeakEntity, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::time::Duration;
@@ -41,7 +43,7 @@ pub fn init(window: AnyWindowHandle, instance: &Instance, cx: &mut App) {
     // Now, before the message loop runs again: the taskbar says when the window's button is
     // there, and the buttons can only go on after that.
     if let Some(hwnd) = hwnd {
-        crate::tray::hook_taskbar(hwnd, tx.clone());
+        taskbar::hook_taskbar(hwnd, tx.clone());
     }
     let tray = Tray::start(tx);
     if tray.is_none() {
@@ -56,7 +58,7 @@ pub fn init(window: AnyWindowHandle, instance: &Instance, cx: &mut App) {
         _call_changed: None,
         look: Look::Idle,
         thumbs: None,
-        dark: crate::tray::dark_taskbar(),
+        dark: taskbar::dark_taskbar(),
     });
     let scale = window.update(cx, |_, window, _| window.scale_factor()).ok();
     apply_icon(scale, cx);
@@ -139,8 +141,8 @@ fn sync(cx: &mut App) {
     let Some(state) = cx.try_global::<TrayState>() else { return };
     let now = state.call.as_ref().and_then(WeakEntity::upgrade).map(|call| {
         let c = call.read(cx);
-        let me = c.session.read(cx).me.id;
-        InCall { muted: c.muted, deafened: c.deafened, speaking: c.is_speaking(me, cx) }
+        let me = c.session.read(cx).me().id;
+        InCall { muted: c.muted(), deafened: c.deafened(), speaking: c.is_speaking(me, cx) }
     });
     let look = Look::of(now);
     let thumbs = now.map(|c| (c.muted, c.deafened));
@@ -167,7 +169,7 @@ fn sync(cx: &mut App) {
     // On the app's next turn, outside every update: the taskbar may call into the window.
     cx.spawn(async move |cx| {
         let thumbs = thumbs.map(|(muted, deafened)| Thumbs { muted, deafened, dark });
-        if !crate::tray::set_thumbs(hwnd, thumbs) {
+        if !taskbar::set_thumbs(hwnd, thumbs) {
             // Tried again on the next change, or once the taskbar button says it is there.
             cx.update(|cx| cx.global_mut::<TrayState>().thumbs = None);
         }
@@ -183,7 +185,7 @@ fn on_close(window: &mut Window, cx: &mut App) -> bool {
         cx.quit();
         return false;
     };
-    crate::tray::hide_window(hwnd);
+    taskbar::hide_window(hwnd);
     if !prefs(cx).tray_notice_seen {
         set_prefs(cx, |p| p.tray_notice_seen = true);
         if let Some(tray) = &cx.global::<TrayState>().tray {
@@ -209,7 +211,7 @@ pub fn attention(window: &Window, title: &str, text: &str, cx: &App) {
         return;
     }
     if let Some(hwnd) = hwnd(window) {
-        crate::tray::flash_window(hwnd);
+        taskbar::flash_window(hwnd);
     }
     if let Some(tray) = cx.try_global::<TrayState>().and_then(|s| s.tray.as_ref()) {
         tray.notify(title, text);
@@ -231,7 +233,7 @@ fn show(cx: &mut App) {
     let window = cx.global::<TrayState>().window;
     let _ = window.update(cx, |_, window, _| {
         if let Some(hwnd) = hwnd(window) {
-            crate::tray::show_window(hwnd);
+            taskbar::show_window(hwnd);
         }
         window.activate_window();
     });
@@ -240,7 +242,7 @@ fn show(cx: &mut App) {
     cx.spawn(async move |cx| {
         cx.background_executor().timer(Duration::from_millis(500)).await;
         cx.update(|cx| {
-            crate::tray::forget_thumbs();
+            taskbar::forget_thumbs();
             cx.global_mut::<TrayState>().thumbs = None;
             sync(cx);
         });
@@ -257,7 +259,7 @@ fn server_view(cx: &App) -> Option<Entity<ServerView>> {
 fn call_state(cx: &App) -> Option<(bool, bool)> {
     let view = server_view(cx)?;
     let call = view.read(cx).call.as_ref()?.read(cx);
-    Some((call.muted, call.deafened))
+    Some((call.muted(), call.deafened()))
 }
 
 /// "Ciranda", then the server and the call, one to a line.
@@ -265,15 +267,15 @@ fn tip(cx: &App) -> String {
     let Some(view) = server_view(cx) else { return "Ciranda".into() };
     let view = view.read(cx);
     let session = view.session.read(cx);
-    let mut tip = format!("Ciranda\n{}", session.server_name);
+    let mut tip = format!("Ciranda\n{}", session.server_name());
     if let Some(call) = &view.call {
         let call = call.read(cx);
         let channel = session.place_name(call.place);
         tip.push('\n');
         tip.push_str(&trf!("In call: {}", "Em chamada: {}", channel));
-        if call.deafened {
+        if call.deafened() {
             tip.push_str(&format!(" · {}", tr!("Deafened", "Som desativado")));
-        } else if call.muted {
+        } else if call.muted() {
             tip.push_str(&format!(" · {}", tr!("Muted", "Silenciado")));
         }
     }
@@ -314,7 +316,7 @@ fn on_event(ev: Event, cx: &mut App) {
         }
         Event::Taskbar => {
             let state = cx.global_mut::<TrayState>();
-            state.dark = crate::tray::dark_taskbar();
+            state.dark = taskbar::dark_taskbar();
             state.thumbs = None;
             sync(cx);
         }

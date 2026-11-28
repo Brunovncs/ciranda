@@ -8,6 +8,7 @@ use super::api::normalize_base;
 use super::secret;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -31,7 +32,7 @@ pub struct Settings {
     pub media_cache_mb: u64,
     pub resolution: String,
     pub framerate: u32,
-    pub priority: String,
+    pub priority: Priority,
     pub audio_input_id: String,
     pub voice_input_id: String,
     pub voice_output_id: String,
@@ -59,32 +60,31 @@ pub struct Settings {
     /// Global hotkeys by action (`mute`, `deafen`, `overlay`, `replay`, `ink`), as Electron
     /// accelerators (`Ctrl+Shift+M`); empty is unbound.
     pub hotkeys: BTreeMap<String, String>,
-    /// Soundboard hotkeys by server address, then by clip id: a clip id only means something on
-    /// the server that gave it.
-    pub clip_hotkeys: BTreeMap<String, BTreeMap<String, String>>,
+    /// Soundboard hotkeys by server, then by clip id: a clip id only means something on the server
+    /// that gave it.
+    pub clip_hotkeys: PerServer<BTreeMap<i64, String>>,
     pub clips_enabled: bool,
-    /// Text channels you silenced, by server address: no unread mark and no sound for them. Yours
-    /// alone and on this computer only; a channel id only means something on its server.
-    pub muted_channels: BTreeMap<String, Vec<i64>>,
+    /// Text channels you silenced, by server: no unread mark and no sound for them. Yours alone
+    /// and on this computer only; a channel id only means something on its server.
+    pub muted_channels: PerServer<Vec<i64>>,
     /// A short tone when a message arrives in a channel you are not looking at.
     pub message_sound: bool,
-    pub hardware_encoding: String,
+    pub hardware_encoding: HardwareEncoding,
+    // The Electron client's, kept as they were: nothing here acts on them, so they stay strings
+    // rather than choices whose other names this client could only guess.
     pub gpu_preference: String,
     pub window_audio_fallback: String,
     // New in the native client.
     /// Asks GitHub for a newer version at start and every few hours.
     pub check_updates: bool,
     pub noise_suppression: bool,
-    /// Which suppressor: "neural" (DeepFilterNet, see `media::deepfilter`) or "classic" (the
-    /// processing module's own).
-    pub noise_suppressor: String,
+    pub noise_suppressor: NoiseSuppressor,
     pub echo_cancellation: bool,
     /// The microphone evened out to one speaking level, as Discord does by default.
     pub auto_gain: bool,
     pub camera_background: Background,
     pub custom_backgrounds: Vec<String>,
-    /// "en", "pt", or empty to follow the system.
-    pub language: String,
+    pub language: Language,
     /// Closing the window leaves Ciranda running in the notification area.
     pub close_to_tray: bool,
     /// The notice saying so has been shown, the first time the window closed to it.
@@ -99,23 +99,22 @@ pub struct Settings {
     pub join_muted: bool,
     /// Where the window was and whether it was maximised, to open it there again.
     pub window: Option<WindowPlace>,
-    /// How loud you hear each person, by server address and then by user id, as a percentage
-    /// (0 is "mute for me"); someone at 100 has no entry.
-    pub voice_volumes: BTreeMap<String, BTreeMap<String, u32>>,
-    /// The text channel last open on each server, by address, to open it again on connecting.
-    pub last_channels: BTreeMap<String, i64>,
-    /// The channel groups you folded in each server's list, by address.
-    pub folded_groups: BTreeMap<String, Vec<i64>>,
-    /// What the screen share picker last shared: "screen" or "window", and its sound: "system",
-    /// "app" or "off".
-    pub share_kind: String,
-    pub share_sound: String,
+    /// How loud you hear each person, by server and then by user id, as a percentage (0 is "mute
+    /// for me"); someone at 100 has no entry.
+    pub voice_volumes: PerServer<BTreeMap<i64, u32>>,
+    /// The text channel last open on each server, to open it again on connecting.
+    pub last_channels: PerServer<i64>,
+    /// The channel groups you folded in each server's list.
+    pub folded_groups: PerServer<Vec<i64>>,
+    /// What the screen share picker last shared, and with which sound.
+    pub share_kind: ShareKind,
+    pub share_sound: ShareSound,
     /// The last composition shared, bottom first, so the picker's "Composite" opens with it.
     pub composite_layout: Vec<CompositeLayer>,
     /// The in-game overlay: who is in your call, over whatever has the screen. Off until turned on.
     pub overlay_enabled: bool,
-    /// Its corner of the screen: "top-left", "top-right", "bottom-left" or "bottom-right".
-    pub overlay_corner: String,
+    /// Its corner of the screen.
+    pub overlay_corner: OverlayCorner,
     /// Only who is talking is listed, not the whole call.
     pub overlay_only_speaking: bool,
     /// While you share your screen, its last seconds are kept, to be saved as a video with a
@@ -129,8 +128,284 @@ pub struct Settings {
     /// The game you are playing shows beside your name ("Playing VALORANT"), found among the
     /// programs running on this computer. On until turned off.
     pub share_activity: bool,
-    /// The years whose review ("Retrospectiva") was already offered on opening, by server address.
-    pub retro_seen: BTreeMap<String, Vec<i32>>,
+    /// The years whose review ("Retrospectiva") was already offered on opening, by server.
+    pub retro_seen: PerServer<Vec<i32>>,
+}
+
+/// A setting that is one of a few names in the file. A name this client does not know does not
+/// parse, so `Store` leaves it in the file as it was until the setting is changed here, and the
+/// default stands in for it meanwhile.
+macro_rules! choice {
+    ($(#[$meta:meta])* $name:ident, default $default:ident { $($(#[$vmeta:meta])* $variant:ident = $text:literal,)+ }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum $name {
+            $($(#[$vmeta])* $variant,)+
+        }
+
+        impl Default for $name {
+            fn default() -> $name {
+                $name::$default
+            }
+        }
+
+        impl $name {
+            /// As the file names it.
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $($name::$variant => $text,)+
+                }
+            }
+
+            pub fn parse(text: &str) -> Option<$name> {
+                match text {
+                    $($text => Some($name::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_str(self.as_str())
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<$name, D::Error> {
+                let text = std::borrow::Cow::<str>::deserialize(d)?;
+                $name::parse(&text).ok_or_else(|| serde::de::Error::unknown_variant(&text, &[$($text),+]))
+            }
+        }
+
+        /// For code that names it as the file does; a name this client does not know is the default.
+        impl From<&str> for $name {
+            fn from(text: &str) -> $name {
+                $name::parse(text).unwrap_or_default()
+            }
+        }
+
+        impl PartialEq<&str> for $name {
+            fn eq(&self, other: &&str) -> bool {
+                self.as_str() == *other
+            }
+        }
+    };
+}
+
+choice! {
+    /// What a screen share gives up first when the link is short.
+    Priority, default Sharp {
+        /// The picture stays sharp; the frame rate drops.
+        Sharp = "sharp",
+        /// The motion stays smooth; the picture softens.
+        Smooth = "smooth",
+    }
+}
+
+choice! {
+    /// Whether the graphics card encodes video when it can.
+    HardwareEncoding, default Auto {
+        Auto = "auto",
+        Off = "off",
+    }
+}
+
+choice! {
+    /// Which noise suppressor runs while `noise_suppression` is on.
+    NoiseSuppressor, default Neural {
+        /// DeepFilterNet, see `media::deepfilter`.
+        Neural = "neural",
+        /// The audio processing module's own.
+        Classic = "classic",
+    }
+}
+
+choice! {
+    /// The window's language.
+    Language, default System {
+        /// Whatever the system is in: Portuguese for Portuguese, English for anything else.
+        System = "",
+        En = "en",
+        Pt = "pt",
+    }
+}
+
+choice! {
+    /// What the screen share picker last shared.
+    ShareKind, default Screen {
+        Screen = "screen",
+        Window = "window",
+        Composite = "composite",
+    }
+}
+
+choice! {
+    /// The sound the screen share picker last shared with the picture.
+    ShareSound, default System {
+        System = "system",
+        /// Only the shared window's program.
+        App = "app",
+        Off = "off",
+    }
+}
+
+choice! {
+    /// The in-game overlay's corner of the screen.
+    OverlayCorner, default TopLeft {
+        TopLeft = "top-left",
+        TopRight = "top-right",
+        BottomLeft = "bottom-left",
+        BottomRight = "bottom-right",
+    }
+}
+
+impl OverlayCorner {
+    pub fn bottom(self) -> bool {
+        matches!(self, OverlayCorner::BottomLeft | OverlayCorner::BottomRight)
+    }
+
+    pub fn right(self) -> bool {
+        matches!(self, OverlayCorner::TopRight | OverlayCorner::BottomRight)
+    }
+}
+
+choice! {
+    /// A source of a saved composition.
+    LayerKind, default Screen {
+        Screen = "screen",
+        Window = "window",
+        Camera = "camera",
+    }
+}
+
+/// A server's address as the per-server settings are keyed: normalised and lowercased, so one
+/// server is one key however its address was typed.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ServerKey(String);
+
+impl ServerKey {
+    pub fn new(address: &str) -> ServerKey {
+        ServerKey(normalize_base(address).to_ascii_lowercase())
+    }
+}
+
+/// A server as the per-server settings take it: an address however typed, or the key already
+/// made from one, which spares a caller asking for every row of a list the work of making it.
+pub trait Server {
+    fn key(&self) -> Cow<'_, ServerKey>;
+    /// What a new entry for it is written under when no saved server has its address.
+    fn address(&self) -> &str;
+}
+
+impl Server for str {
+    fn key(&self) -> Cow<'_, ServerKey> {
+        Cow::Owned(ServerKey::new(self))
+    }
+
+    fn address(&self) -> &str {
+        self
+    }
+}
+
+impl Server for String {
+    fn key(&self) -> Cow<'_, ServerKey> {
+        self.as_str().key()
+    }
+
+    fn address(&self) -> &str {
+        self
+    }
+}
+
+impl Server for ServerKey {
+    fn key(&self) -> Cow<'_, ServerKey> {
+        Cow::Borrowed(self)
+    }
+
+    fn address(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A setting kept per server, found by `ServerKey` and written under the address it was first
+/// saved with, as the file always had it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PerServer<T>(BTreeMap<ServerKey, (String, T)>);
+
+impl<T> Default for PerServer<T> {
+    fn default() -> Self {
+        PerServer(BTreeMap::new())
+    }
+}
+
+impl<T> PerServer<T> {
+    pub fn get(&self, server: &ServerKey) -> Option<&T> {
+        self.0.get(server).map(|(_, v)| v)
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn values(&self) -> impl Iterator<Item = &T> {
+        self.0.values().map(|(_, v)| v)
+    }
+
+    /// The server's entry, made under `address` when it has none yet.
+    fn entry(&mut self, server: ServerKey, address: String) -> &mut T
+    where
+        T: Default,
+    {
+        &mut self.0.entry(server).or_insert_with(|| (address, T::default())).1
+    }
+
+    fn insert(&mut self, server: ServerKey, address: String, value: T) {
+        match self.0.get_mut(&server) {
+            Some((_, v)) => *v = value,
+            None => {
+                self.0.insert(server, (address, value));
+            }
+        }
+    }
+
+    fn remove(&mut self, server: &ServerKey) {
+        self.0.remove(server);
+    }
+}
+
+impl<T: Serialize> Serialize for PerServer<T> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        // In the order of the addresses, as the plain map this replaced wrote them.
+        let by_address: BTreeMap<&str, &T> = self.0.values().map(|(address, v)| (address.as_str(), v)).collect();
+        by_address.serialize(s)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for PerServer<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut out = BTreeMap::new();
+        for (address, v) in BTreeMap::<String, T>::deserialize(d)? {
+            // One server under two spellings: the first, which is the one lookups always found.
+            out.entry(ServerKey::new(&address)).or_insert((address, v));
+        }
+        Ok(PerServer(out))
+    }
+}
+
+/// How far a change to the settings goes, which decides what it asks of the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moved {
+    /// At most the levels a slider drags through and what is only kept for the next start (the
+    /// window's place, the last channel). Nothing kept drawn reads those from here, so such a
+    /// change needs no window-wide redraw.
+    Levels,
+    /// Only the custom theme's colours: everything is drawn again, but a colour dragged across
+    /// the picker need not be written at every step.
+    Colour,
+    Further,
 }
 
 /// The window's place on the screens, in logical pixels: its size and position when not
@@ -211,22 +486,32 @@ pub fn same_server(a: &str, b: &str) -> bool {
 }
 
 impl Settings {
-    /// Whether the two differ in at most the levels a slider drags through and what is only
-    /// kept for the next start (the window's place, the last channel). Nothing kept drawn reads
-    /// those from here, so such a change needs no window-wide redraw.
-    pub fn same_but_levels(&self, other: &Settings) -> bool {
-        let mut a = self.clone();
-        a.mic_gain = other.mic_gain;
-        a.mic_sensitivity = other.mic_sensitivity;
-        a.sound_volume = other.sound_volume;
-        a.soundpad_volume = other.soundpad_volume;
-        a.music_volume = other.music_volume;
-        a.media_cache_mb = other.media_cache_mb;
-        a.window = other.window;
-        a.voice_volumes.clone_from(&other.voice_volumes);
-        a.last_channels.clone_from(&other.last_channels);
-        a.folded_groups.clone_from(&other.folded_groups);
-        a == *other
+    /// How far these settings moved from `before`, which differs from them; `before` is spent
+    /// finding out, so nothing big is copied.
+    pub fn moved_from(&self, mut before: Settings) -> Moved {
+        let levels =
+            |s: &Settings| (s.mic_gain, s.mic_sensitivity, s.sound_volume, s.soundpad_volume, s.music_volume, s.media_cache_mb, s.window);
+        let same_levels = levels(self) == levels(&before)
+            && self.voice_volumes == before.voice_volumes
+            && self.last_channels == before.last_channels
+            && self.folded_groups == before.folded_groups;
+        if same_levels {
+            before.custom_theme.clone_from(&self.custom_theme);
+            return if before == *self { Moved::Colour } else { Moved::Further };
+        }
+        (
+            before.mic_gain,
+            before.mic_sensitivity,
+            before.sound_volume,
+            before.soundpad_volume,
+            before.music_volume,
+            before.media_cache_mb,
+            before.window,
+        ) = levels(self);
+        before.voice_volumes.clone_from(&self.voice_volumes);
+        before.last_channels.clone_from(&self.last_channels);
+        before.folded_groups.clone_from(&self.folded_groups);
+        if before == *self { Moved::Levels } else { Moved::Further }
     }
 
     /// That server, as any of your accounts saved it.
@@ -427,125 +712,133 @@ impl Settings {
     }
 
     /// The combination bound to an action, or "" for none. Clips are looked up on `server`.
-    pub fn hotkey(&self, server: &str, action: HotkeyAction) -> &str {
+    pub fn hotkey(&self, server: &(impl Server + ?Sized), action: HotkeyAction) -> &str {
         match action {
-            HotkeyAction::Mute => self.hotkeys.get("mute"),
-            HotkeyAction::Deafen => self.hotkeys.get("deafen"),
-            HotkeyAction::Overlay => self.hotkeys.get("overlay"),
-            HotkeyAction::Replay => self.hotkeys.get("replay"),
-            HotkeyAction::Ink => self.hotkeys.get("ink"),
-            HotkeyAction::Clip(id) => self.server_clip_hotkeys(server).and_then(|m| m.get(&id.to_string())),
+            HotkeyAction::Clip(id) => self.server_clip_hotkeys(server).and_then(|m| m.get(&id)),
+            _ => action.name().and_then(|name| self.hotkeys.get(name)),
         }
         .map_or("", String::as_str)
     }
 
-    /// The key a per-server map already has for `server`, or else the address it was saved with.
-    fn server_key<T>(&self, map: &BTreeMap<String, T>, server: &str) -> String {
-        map.keys()
-            .find(|url| same_server(url, server))
-            .cloned()
-            .or_else(|| self.saved_server(server).map(|s| s.url.clone()))
-            .unwrap_or_else(|| server.to_string())
-    }
-
-    fn on_server<'a, T>(map: &'a BTreeMap<String, T>, server: &str) -> Option<&'a T> {
-        map.iter().find(|(url, _)| same_server(url, server)).map(|(_, v)| v)
+    /// `server`'s key, and the address a new entry for it is written under: the one its saved
+    /// server has, or else the one given.
+    fn place_of(&self, server: &(impl Server + ?Sized)) -> (ServerKey, String) {
+        let key = server.key().into_owned();
+        let address = match self.saved_servers.iter().find(|s| ServerKey::new(&s.url) == key) {
+            Some(s) => s.url.clone(),
+            None => server.address().to_string(),
+        };
+        (key, address)
     }
 
     /// How loud you hear each person on `server`, by user id, as a gain (1 is as they are).
-    pub fn voice_volumes_on(&self, server: &str) -> HashMap<i64, f32> {
-        let Some(m) = Self::on_server(&self.voice_volumes, server) else { return HashMap::new() };
-        m.iter().filter_map(|(id, pct)| Some((id.parse().ok()?, *pct as f32 / 100.))).collect()
+    pub fn voice_volumes_on(&self, server: &(impl Server + ?Sized)) -> HashMap<i64, f32> {
+        let Some(m) = self.voice_volumes.get(&server.key()) else { return HashMap::new() };
+        m.iter().map(|(id, pct)| (*id, *pct as f32 / 100.)).collect()
     }
 
-    pub fn set_voice_volume(&mut self, server: &str, user: i64, gain: f32) {
-        let url = self.server_key(&self.voice_volumes, server);
-        let m = self.voice_volumes.entry(url.clone()).or_default();
+    pub fn set_voice_volume(&mut self, server: &(impl Server + ?Sized), user: i64, gain: f32) {
+        let (key, address) = self.place_of(server);
+        let m = self.voice_volumes.entry(key.clone(), address);
         let pct = (gain * 100.).round().max(0.) as u32;
         if pct == 100 {
-            m.remove(&user.to_string());
+            m.remove(&user);
         } else {
-            m.insert(user.to_string(), pct);
+            m.insert(user, pct);
         }
         if m.is_empty() {
-            self.voice_volumes.remove(&url);
+            self.voice_volumes.remove(&key);
         }
     }
 
-    pub fn last_channel(&self, server: &str) -> Option<i64> {
-        Self::on_server(&self.last_channels, server).copied()
+    pub fn last_channel(&self, server: &(impl Server + ?Sized)) -> Option<i64> {
+        self.last_channels.get(&server.key()).copied()
     }
 
-    pub fn set_last_channel(&mut self, server: &str, channel: i64) {
-        let url = self.server_key(&self.last_channels, server);
-        self.last_channels.insert(url, channel);
+    pub fn set_last_channel(&mut self, server: &(impl Server + ?Sized), channel: i64) {
+        let (key, address) = self.place_of(server);
+        self.last_channels.insert(key, address, channel);
     }
 
-    pub fn folded_groups_on(&self, server: &str) -> &[i64] {
-        Self::on_server(&self.folded_groups, server).map_or(&[], Vec::as_slice)
+    pub fn folded_groups_on(&self, server: &(impl Server + ?Sized)) -> &[i64] {
+        self.folded_groups.get(&server.key()).map_or(&[], Vec::as_slice)
     }
 
-    pub fn set_folded_groups(&mut self, server: &str, mut groups: Vec<i64>) {
-        let url = self.server_key(&self.folded_groups, server);
+    pub fn set_folded_groups(&mut self, server: &(impl Server + ?Sized), mut groups: Vec<i64>) {
+        let (key, address) = self.place_of(server);
         groups.sort_unstable();
         if groups.is_empty() {
-            self.folded_groups.remove(&url);
+            self.folded_groups.remove(&key);
         } else {
-            self.folded_groups.insert(url, groups);
+            self.folded_groups.insert(key, address, groups);
         }
     }
 
     /// Whether you silenced this channel on `server`.
-    pub fn channel_muted(&self, server: &str, channel: i64) -> bool {
-        self.muted_channels.iter().any(|(url, ids)| same_server(url, server) && ids.contains(&channel))
+    pub fn channel_muted(&self, server: &(impl Server + ?Sized), channel: i64) -> bool {
+        self.muted_channels.get(&server.key()).is_some_and(|ids| ids.contains(&channel))
     }
 
-    pub fn set_channel_muted(&mut self, server: &str, channel: i64, muted: bool) {
-        let url = self.server_key(&self.muted_channels, server);
-        let ids = self.muted_channels.entry(url.clone()).or_default();
+    pub fn set_channel_muted(&mut self, server: &(impl Server + ?Sized), channel: i64, muted: bool) {
+        let (key, address) = self.place_of(server);
+        let ids = self.muted_channels.entry(key.clone(), address);
         ids.retain(|&id| id != channel);
         if muted {
             ids.push(channel);
         }
         if ids.is_empty() {
-            self.muted_channels.remove(&url);
+            self.muted_channels.remove(&key);
+        }
+    }
+
+    /// Whether the year in review of `year` was already offered on `server`.
+    pub fn retro_seen_on(&self, server: &(impl Server + ?Sized), year: i32) -> bool {
+        self.retro_seen.get(&server.key()).is_some_and(|years| years.contains(&year))
+    }
+
+    pub fn set_retro_seen(&mut self, server: &(impl Server + ?Sized), year: i32) {
+        let (key, address) = self.place_of(server);
+        let years = self.retro_seen.entry(key, address);
+        if !years.contains(&year) {
+            years.push(year);
         }
     }
 
     /// A server's soundboard hotkeys, by clip id.
-    pub fn server_clip_hotkeys(&self, server: &str) -> Option<&BTreeMap<String, String>> {
-        self.clip_hotkeys.iter().find(|(url, _)| same_server(url, server)).map(|(_, m)| m)
+    pub fn server_clip_hotkeys(&self, server: &(impl Server + ?Sized)) -> Option<&BTreeMap<i64, String>> {
+        self.clip_hotkeys.get(&server.key())
     }
 
     /// Binds `combo` to an action, or unbinds it when empty. One combination does one thing:
     /// binding one that is taken moves it here.
-    pub fn bind_hotkey(&mut self, server: &str, action: HotkeyAction, combo: &str) {
+    pub fn bind_hotkey(&mut self, server: &(impl Server + ?Sized), action: HotkeyAction, combo: &str) {
         let taken = |c: &str| !combo.is_empty() && c.eq_ignore_ascii_case(combo);
         let (name, clip) = match action {
-            HotkeyAction::Mute => ("mute", String::new()),
-            HotkeyAction::Deafen => ("deafen", String::new()),
-            HotkeyAction::Overlay => ("overlay", String::new()),
-            HotkeyAction::Replay => ("replay", String::new()),
-            HotkeyAction::Ink => ("ink", String::new()),
-            HotkeyAction::Clip(id) => ("", id.to_string()),
+            HotkeyAction::Clip(id) => (None, Some(id)),
+            _ => (action.name(), None),
         };
         for (k, v) in self.hotkeys.iter_mut() {
-            if k != name && taken(v) {
+            if Some(k.as_str()) != name && taken(v) {
                 v.clear();
             }
         }
-        let url = self.server_key(&self.clip_hotkeys, server);
-        let clips = self.clip_hotkeys.entry(url.clone()).or_default();
-        clips.retain(|id, v| *id == clip || !taken(v));
-        if !name.is_empty() {
-            self.hotkeys.insert(name.into(), combo.into());
-        } else if combo.is_empty() {
-            clips.remove(&clip);
-        } else {
-            clips.insert(clip, combo.into());
+        let (key, address) = self.place_of(server);
+        let clips = self.clip_hotkeys.entry(key.clone(), address);
+        clips.retain(|id, v| Some(*id) == clip || !taken(v));
+        match (name, clip) {
+            (Some(name), _) => {
+                self.hotkeys.insert(name.into(), combo.into());
+            }
+            (None, Some(id)) if combo.is_empty() => {
+                clips.remove(&id);
+            }
+            (None, Some(id)) => {
+                clips.insert(id, combo.into());
+            }
+            (None, None) => {}
         }
-        if self.clip_hotkeys.get(&url).is_some_and(|m| m.is_empty()) {
-            self.clip_hotkeys.remove(&url);
+        if self.clip_hotkeys.get(&key).is_some_and(BTreeMap::is_empty) {
+            self.clip_hotkeys.remove(&key);
         }
     }
 }
@@ -563,6 +856,20 @@ pub enum HotkeyAction {
     Ink,
     /// Plays a soundboard clip, by id, on the server it belongs to.
     Clip(i64),
+}
+
+impl HotkeyAction {
+    /// Its key in `hotkeys`. None for a clip, whose binding is kept per server instead.
+    pub fn name(self) -> Option<&'static str> {
+        match self {
+            HotkeyAction::Mute => Some("mute"),
+            HotkeyAction::Deafen => Some("deafen"),
+            HotkeyAction::Overlay => Some("overlay"),
+            HotkeyAction::Replay => Some("replay"),
+            HotkeyAction::Ink => Some("ink"),
+            HotkeyAction::Clip(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -597,8 +904,7 @@ pub enum Background {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CompositeLayer {
-    /// "screen", "window" or "camera".
-    pub kind: String,
+    pub kind: LayerKind,
     /// A screen's monitor id, a window's handle as it was (found again by `app` and `title` once
     /// it has changed) or a camera's device id.
     pub id: String,
@@ -627,7 +933,7 @@ impl Default for Settings {
             media_cache_mb: 512,
             resolution: String::new(),
             framerate: 0,
-            priority: "sharp".into(),
+            priority: Priority::Sharp,
             audio_input_id: String::new(),
             voice_input_id: String::new(),
             voice_output_id: String::new(),
@@ -648,21 +954,21 @@ impl Default for Settings {
             mention_sound: true,
             sound_volume: 100,
             hotkeys: BTreeMap::new(),
-            clip_hotkeys: BTreeMap::new(),
+            clip_hotkeys: PerServer::default(),
             clips_enabled: false,
-            muted_channels: BTreeMap::new(),
+            muted_channels: PerServer::default(),
             message_sound: true,
-            hardware_encoding: "auto".into(),
+            hardware_encoding: HardwareEncoding::Auto,
             gpu_preference: "auto".into(),
             window_audio_fallback: "silent".into(),
             check_updates: true,
             noise_suppression: true,
-            noise_suppressor: "neural".into(),
+            noise_suppressor: NoiseSuppressor::Neural,
             echo_cancellation: true,
             auto_gain: true,
             camera_background: Background::None,
             custom_backgrounds: Vec::new(),
-            language: String::new(),
+            language: Language::System,
             close_to_tray: true,
             tray_notice_seen: false,
             news_seen: String::new(),
@@ -670,20 +976,20 @@ impl Default for Settings {
             confirm_server_switch: true,
             join_muted: true,
             window: None,
-            voice_volumes: BTreeMap::new(),
-            last_channels: BTreeMap::new(),
-            folded_groups: BTreeMap::new(),
-            share_kind: "screen".into(),
-            share_sound: "system".into(),
+            voice_volumes: PerServer::default(),
+            last_channels: PerServer::default(),
+            folded_groups: PerServer::default(),
+            share_kind: ShareKind::Screen,
+            share_sound: ShareSound::System,
             composite_layout: Vec::new(),
             overlay_enabled: false,
-            overlay_corner: "top-left".into(),
+            overlay_corner: OverlayCorner::TopLeft,
             overlay_only_speaking: false,
             replay_enabled: true,
             replay_seconds: 30,
             ink_enabled: true,
             share_activity: true,
-            retro_seen: BTreeMap::new(),
+            retro_seen: PerServer::default(),
         }
     }
 }
@@ -870,30 +1176,34 @@ impl Store {
             Ok(Value::Object(fresh)) => fresh,
             _ => Map::new(),
         };
-        // Compared with `unread` as it is, in the clear, and written sealed. A locked secret stays
-        // as it was until something takes its place.
-        let mut stored = fresh.clone();
-        let (sealed, locked) = (&mut self.sealed, &mut self.locked);
-        each_secret(&mut stored, &mut |at, s| {
-            if s.is_empty() {
-                if let Some(kept) = locked.get(&at) {
-                    s.clone_from(kept);
-                }
-            } else {
-                locked.remove(&at);
-                *s = sealed.entry(std::mem::take(s)).or_insert_with_key(|plain| secret::seal(plain)).clone();
-            }
-        });
+        // Compared with `unread` as it is, in the clear, and written sealed.
+        let (mut written, mut left) = (Map::new(), Map::new());
         for (k, v) in fresh {
             if self.unread.get(&k) == Some(&v) {
-                continue;
-            }
-            self.unread.remove(&k);
-            if let Some(v) = stored.remove(&k) {
-                self.raw.insert(k, v);
+                left.insert(k, v);
+            } else {
+                self.unread.remove(&k);
+                written.insert(k, v);
             }
         }
-        serde_json::to_string_pretty(&Value::Object(self.raw.clone())).unwrap_or_default()
+        // A locked secret stays as it was until something takes its place. The keys left as they
+        // were are gone through too, so what is locked and what is sealed is kept the same way
+        // whichever keys a save writes.
+        let (sealed, locked) = (&mut self.sealed, &mut self.locked);
+        for map in [&mut written, &mut left] {
+            each_secret(map, &mut |at, s| {
+                if s.is_empty() {
+                    if let Some(kept) = locked.get(&at) {
+                        s.clone_from(kept);
+                    }
+                } else {
+                    locked.remove(&at);
+                    *s = sealed.entry(std::mem::take(s)).or_insert_with_key(|plain| secret::seal(plain)).clone();
+                }
+            });
+        }
+        self.raw.extend(written);
+        serde_json::to_string_pretty(&self.raw).unwrap_or_default()
     }
 
     pub fn path(&self) -> &Path {
@@ -1351,7 +1661,9 @@ mod tests {
         s.bind_hotkey(pi, HotkeyAction::Clip(3), "Ctrl+Alt+D");
         s.bind_hotkey("box:9000", HotkeyAction::Clip(3), "Ctrl+Alt+B");
         // Keyed by the address the server was saved under.
-        assert!(s.clip_hotkeys.contains_key("http://pi.local:8080"));
+        let written = serde_json::to_value(&s.clip_hotkeys).unwrap();
+        assert_eq!(written["http://pi.local:8080"], serde_json::json!({ "3": "Ctrl+Alt+D" }));
+        assert_eq!(written["box:9000"], serde_json::json!({ "3": "Ctrl+Alt+B" }));
         assert_eq!(s.hotkey(pi, HotkeyAction::Clip(3)), "Ctrl+Alt+D");
         assert_eq!(s.hotkey("box:9000", HotkeyAction::Clip(3)), "Ctrl+Alt+B");
 
@@ -1413,7 +1725,70 @@ mod tests {
         let before = s.clone();
         s.window = Some(WindowPlace { x: 10., y: 20., width: 900., height: 700., maximized: true });
         s.set_voice_volume("https://a.example", 7, 0.5);
-        assert!(s.same_but_levels(&before), "none of it needs the window drawn again");
+        assert_eq!(s.moved_from(before.clone()), Moved::Levels, "none of it needs the window drawn again");
+        let mut colour = before.clone();
+        colour.custom_theme = Some(CustomTheme { bg: "#000".into(), surface: "#111".into(), text: "#fff".into(), accent: "#f0f".into() });
+        assert_eq!(colour.moved_from(before.clone()), Moved::Colour);
+        colour.mic_gain = 50;
+        assert_eq!(colour.moved_from(before.clone()), Moved::Further, "a colour and a level at once is written straight away");
+        let mut further = before.clone();
+        further.theme = "onyx".into();
+        assert_eq!(further.moved_from(before), Moved::Further);
+    }
+
+    #[test]
+    fn per_server_settings_are_found_however_the_address_is_typed_and_written_as_saved() {
+        let (dir, path) = scratch(
+            "per-server",
+            r#"{"voiceVolumes":{"PI.local:8080":{"7":0,"12":150},"http://pi.local:8080/":{"7":50}},
+                "mutedChannels":{"https://a.example":[3]},"retroSeen":{"http://box:9000":[2025]}}"#,
+        );
+        let mut store = Store::load_from(path.clone());
+        let v = &store.values;
+        assert_eq!(v.voice_volumes_on("http://pi.local:8080"), HashMap::from([(7, 0.), (12, 1.5)]), "the first spelling, as before");
+        let key = ServerKey::new("https://A.example/");
+        assert!(v.channel_muted(&key, 3) && !v.channel_muted(&key, 4));
+        assert!(v.retro_seen_on("box:9000", 2025) && !v.retro_seen_on("box:9000", 2026));
+        store.update(|s| {
+            s.set_retro_seen("BOX:9000", 2026);
+            s.set_voice_volume("pi.local:8080", 12, 1.);
+        });
+        let back: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back["voiceVolumes"], serde_json::json!({ "PI.local:8080": { "7": 0 } }));
+        assert_eq!(back["retroSeen"], serde_json::json!({ "http://box:9000": [2025, 2026] }));
+        assert_eq!(back["mutedChannels"], serde_json::json!({ "https://a.example": [3] }));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_choice_this_client_does_not_know_is_kept_in_the_file() {
+        let (dir, path) = scratch(
+            "choices",
+            r#"{"priority":"smooth","noiseSuppressor":"rnnoise","language":"fr","overlayCorner":"bottom-right","hardwareEncoding":"off",
+                "shareKind":"composite","shareSound":"app","gpuPreference":"high-performance",
+                "compositeLayout":[{"kind":"screen","id":"1"},{"kind":"hologram","id":"2"}]}"#,
+        );
+        let mut store = Store::load_from(path.clone());
+        let v = &store.values;
+        assert_eq!((v.priority, v.noise_suppressor, v.language), (Priority::Smooth, NoiseSuppressor::Neural, Language::System));
+        assert_eq!((v.overlay_corner, v.hardware_encoding), (OverlayCorner::BottomRight, HardwareEncoding::Off));
+        assert_eq!((v.share_kind, v.share_sound), (ShareKind::Composite, ShareSound::App));
+        assert!(v.overlay_corner.bottom() && v.overlay_corner.right());
+        assert!(v.composite_layout.is_empty());
+        store.update(|s| s.mic_gain = 90);
+        let back: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!((back["noiseSuppressor"].as_str(), back["language"].as_str()), (Some("rnnoise"), Some("fr")));
+        assert_eq!((back["priority"].as_str(), back["gpuPreference"].as_str()), (Some("smooth"), Some("high-performance")));
+        assert_eq!(back["compositeLayout"][1]["kind"], "hologram");
+        store.update(|s| s.noise_suppressor = NoiseSuppressor::Classic);
+        let back: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            (back["noiseSuppressor"].as_str(), back["language"].as_str()),
+            (Some("classic"), Some("fr")),
+            "until it is changed here"
+        );
+        assert!(NoiseSuppressor::Classic == "classic" && Language::from("pt") == Language::Pt && Language::from("xx") == Language::System);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

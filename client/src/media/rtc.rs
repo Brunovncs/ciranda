@@ -546,7 +546,7 @@ async fn negotiate(
     cryptors: Vec<FrameCryptor>,
     opus: &[(&str, String)],
 ) -> Result<Link, ApiError> {
-    let fail = |m: String| ApiError { status: 0, code: ErrorCode::MediaError, message: m, body: Default::default() };
+    let fail = |m: String| ApiError::local(ErrorCode::MediaError, m);
     // The bindings always pass the legacy offerToReceive options, and `false` turns receiving
     // transceivers inactive, so watching has to ask for it.
     let options = OfferOptions { ice_restart: false, offer_to_receive_audio: receive, offer_to_receive_video: receive };
@@ -591,12 +591,7 @@ async fn negotiate(
 }
 
 fn new_pc(ice: &[IceServer]) -> Result<(PeerConnection, Gathering), ApiError> {
-    let pc = factory().create_peer_connection(config(ice)).map_err(|e| ApiError {
-        status: 0,
-        code: ErrorCode::MediaError,
-        message: e.message,
-        body: Default::default(),
-    })?;
+    let pc = factory().create_peer_connection(config(ice)).map_err(|e| ApiError::local(ErrorCode::MediaError, e.message))?;
     let done = Arc::new(tokio::sync::Notify::new());
     let candidates: Candidates = Default::default();
     let g = done.clone();
@@ -628,7 +623,7 @@ pub async fn publish(
         stream_ids: vec!["harmony".into()],
         send_encodings: Vec::new(),
     };
-    let fail = |m: String| ApiError { status: 0, code: ErrorCode::MediaError, message: m, body: Default::default() };
+    let fail = |m: String| ApiError::local(ErrorCode::MediaError, m);
     // A share's sound goes with its picture, in stereo (music, games) at its own bitrate. A
     // microphone goes alone, with DTX: through silence a packet every 400 ms instead of 50 a
     // second, still often enough for a listener's 8 s stall check.
@@ -768,7 +763,7 @@ pub async fn watch(
 ) -> Result<Link, ApiError> {
     let (pc, gathered) = new_pc(ice)?;
     let init = || RtpTransceiverInit { direction: RtpTransceiverDirection::RecvOnly, stream_ids: Vec::new(), send_encodings: Vec::new() };
-    let fail = |m: String| ApiError { status: 0, code: ErrorCode::MediaError, message: m, body: Default::default() };
+    let fail = |m: String| ApiError::local(ErrorCode::MediaError, m);
     let mut cryptors = Vec::new();
     if video {
         let t = pc.add_transceiver_for_media(MediaType::Video, init()).map_err(|e| fail(e.message))?;

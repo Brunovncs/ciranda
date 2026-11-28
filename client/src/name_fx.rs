@@ -6,11 +6,11 @@
 //! frame for a name. A system that asks for less motion gets them still everywhere (GPUI holds
 //! repeating animations at their start).
 //!
-//! Name styles go with the colour themes (`crate::theme::scenes`), as Discord's display name
+//! Name styles go with the colour themes (`crate::theme::Scene`), as Discord's display name
 //! styles do: a typeface of their own, and colour on some. Servers that know them say
 //! `name-styles`.
 
-use crate::theme::{Theme, px};
+use crate::theme::{Scene, Theme, px};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     Animation, AnimationExt, AnyElement, ElementId, FontWeight, HighlightStyle, Hsla, IntoElement, ParentElement, Styled, StyledText, div,
@@ -30,17 +30,10 @@ pub fn all() -> [(&'static str, &'static str); 6] {
     ]
 }
 
-/// The name styles, in the picker's order, after the effects.
+/// The name styles, one per colour theme and named as it is, in the picker's order, after the
+/// effects.
 pub fn styles() -> [(&'static str, &'static str); 7] {
-    [
-        ("vicecity", "Vice City"),
-        ("middleearth", tr!("Middle-earth", "Terra Média")),
-        ("bullworth", "Bullworth"),
-        ("division", tr!("Division", "Divisão")),
-        ("blocks", tr!("Blocks", "Blocos")),
-        ("nightcity", "Night City"),
-        ("outerwilds", "Outer Wilds"),
-    ]
+    Scene::ALL.map(|s| (s.key(), s.title()))
 }
 
 /// How a style colours a name.
@@ -69,22 +62,21 @@ struct Style {
     spaced: bool,
 }
 
-fn style(key: &str) -> Option<Style> {
+fn style(scene: Scene) -> Style {
     let s = |font, weight, paint, upper| Style { font, weight, paint, upper, spaced: false };
-    Some(match key {
-        "vicecity" => s(vice_city_font(), FontWeight::NORMAL, Paint::Plain, false),
-        "middleearth" => s("Cinzel Decorative", FontWeight::BOLD, Paint::Band("gold"), false),
-        "bullworth" => s("Permanent Marker", FontWeight::NORMAL, Paint::Plain, false),
-        "division" => s("Chakra Petch", FontWeight::SEMIBOLD, Paint::Solid(0xff7a1f, 0xb34a00), true),
+    match scene {
+        Scene::ViceCity => s(vice_city_font(), FontWeight::NORMAL, Paint::Plain, false),
+        Scene::MiddleEarth => s("Cinzel Decorative", FontWeight::BOLD, Paint::Band("gold"), false),
+        Scene::Bullworth => s("Permanent Marker", FontWeight::NORMAL, Paint::Plain, false),
+        Scene::Division => s("Chakra Petch", FontWeight::SEMIBOLD, Paint::Solid(0xff7a1f, 0xb34a00), true),
         // Minecraft-Font: Idrees Hassan's free rendition of the game's own lettering.
-        "blocks" => s("Minecraft", FontWeight::MEDIUM, Paint::Shadow, false),
+        Scene::Blocks => s("Minecraft", FontWeight::MEDIUM, Paint::Shadow, false),
         // Rajdhani is Cyberpunk 2077's interface typeface.
-        "nightcity" => s("Rajdhani", FontWeight::BOLD, Paint::Glitch(0xfcee0a, 0x6f6500), true),
+        Scene::NightCity => s("Rajdhani", FontWeight::BOLD, Paint::Glitch(0xfcee0a, 0x6f6500), true),
         // The title's lettering is geometric and spread wide, in the campfire's orange; Jura is
         // the nearest free face, and the fan-made one is used where it is installed.
-        "outerwilds" => Style { spaced: true, ..s(outer_wilds_font(), FontWeight::SEMIBOLD, Paint::Solid(0xef7b39, 0xa8480f), true) },
-        _ => return None,
-    })
+        Scene::OuterWilds => Style { spaced: true, ..s(outer_wilds_font(), FontWeight::SEMIBOLD, Paint::Solid(0xef7b39, 0xa8480f), true) },
+    }
 }
 
 /// How often a glitching name tears, and for how much of that.
@@ -198,7 +190,7 @@ pub fn name(id: impl Into<ElementId>, name: &str, fx: Option<&str>, live: bool, 
     let text: gpui::SharedString = name.to_string().into();
     let Some(fx) = known(fx) else { return div().text_color(plain).child(text).into_any_element() };
     let dark = t.dark;
-    if let Some(st) = style(fx) {
+    if let Some(st) = Scene::from_key(fx).map(style) {
         let text = if st.upper { name.to_uppercase() } else { name.to_string() };
         // A hair space between letters spreads them as a title is spaced.
         let text = if st.spaced { text.chars().map(String::from).collect::<Vec<_>>().join("\u{200a}") } else { text };
@@ -287,9 +279,6 @@ mod tests {
         let server = include_str!("../../server/src/accounts.js");
         for (k, _) in all().into_iter().chain(styles()) {
             assert!(server.contains(&format!("'{k}'")), "the server does not take {k}");
-        }
-        for (k, _) in styles() {
-            assert!(style(k).is_some(), "{k} has no style");
         }
     }
 

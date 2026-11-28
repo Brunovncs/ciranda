@@ -8,7 +8,7 @@
 
 use crate::core::types::UserId;
 use crate::session::Session;
-use crate::theme::{FONT, current, px, radius};
+use crate::theme::{FONT, current, px, radius, text};
 use crate::ui::overlay::Dismiss;
 use crate::widgets::*;
 use gpui::prelude::FluentBuilder;
@@ -288,7 +288,7 @@ impl Retro {
 
     fn person(&mut self, id: UserId, size: f32, cx: &mut Context<Self>) -> (String, gpui::Div) {
         let name = self.session.read(cx).display_name(Some(id), None);
-        let image = self.session.update(cx, |s, cx| s.avatar(id, cx));
+        let image = self.session.read(cx).avatar(id);
         let face = avatar(&name, image, size, None);
         (name, face)
     }
@@ -296,7 +296,7 @@ impl Retro {
     fn emoji(&mut self, e: &str, size: f32, cx: &mut Context<Self>) -> AnyElement {
         if let Some(name) = e.strip_prefix(':').and_then(|e| e.strip_suffix(':')) {
             let custom = self.session.read(cx).emoji(name).cloned();
-            if let Some(crate::session::Picture::Ready(image)) = custom.map(|c| self.session.update(cx, |s, cx| s.picture(&c.hash, cx))) {
+            if let Some(crate::session::Picture::Ready(image)) = custom.map(|c| self.session.read(cx).picture(&c.hash)) {
                 return img(image).size(px(size)).into_any_element();
             }
         }
@@ -310,7 +310,7 @@ impl Retro {
         let since = |at: Option<i64>| at.filter(|&a| a > year_start(y.year)).map(day_of_ms);
         match which {
             Slide::Hello => {
-                let server = self.session.read(cx).server_name.clone();
+                let server = self.session.read(cx).server_name().to_string();
                 column()
                     .items_center()
                     .justify_center()
@@ -318,7 +318,7 @@ impl Retro {
                     .child(crate::ui::brand_mark(64., &current()))
                     .child(kicker(tr!("Year in review", "Retrospectiva"), soft))
                     .child(big_year(y.year, 72.))
-                    .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).text_color(white).child(server))
+                    .child(div().text_size(px(text::HEADLINE.0)).font_weight(FontWeight::SEMIBOLD).text_color(white).child(server))
                     .child(line(tr!("What you all did together this year.", "O que vocês fizeram juntos este ano."), soft))
                     .child(div().pt(px(18.)).child(line(tr!("→ to go on", "→ para seguir"), white.opacity(0.5))))
                     .into_any_element()
@@ -334,7 +334,7 @@ impl Retro {
                             .items_center()
                             .gap(px(6.))
                             .child(face)
-                            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(white).child(name))
+                            .child(div().text_size(px(text::CONTROL.0)).font_weight(FontWeight::SEMIBOLD).text_color(white).child(name))
                             .child(line(trf!("{} messages", "{} mensagens", thousands(c.n)), soft))
                             .with_animation(
                                 ("podium", i),
@@ -449,10 +449,15 @@ impl Retro {
                             div()
                                 .flex()
                                 .flex_col()
-                                .child(div().text_size(px(12.)).text_color(soft).child(tr!("The duo of the year", "A dupla do ano")))
                                 .child(
                                     div()
-                                        .text_size(px(15.))
+                                        .text_size(px(text::CAPTION.0))
+                                        .text_color(soft)
+                                        .child(tr!("The duo of the year", "A dupla do ano")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(text::LEAD.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(white)
                                         .child(trf!("{} & {}", "{} & {}", a, b)),
@@ -479,8 +484,19 @@ impl Retro {
                             div()
                                 .flex()
                                 .flex_col()
-                                .child(div().text_size(px(12.)).text_color(soft).child(tr!("The longest hangout", "A maior resenha")))
-                                .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(white).child(duration(h.ms)))
+                                .child(
+                                    div()
+                                        .text_size(px(text::CAPTION.0))
+                                        .text_color(soft)
+                                        .child(tr!("The longest hangout", "A maior resenha")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(text::LEAD.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(white)
+                                        .child(duration(h.ms)),
+                                )
                                 .child(line(
                                     match h.name {
                                         Some(n) => trf!("{} · {}", "{} · {}", day_of_ms(h.started_at), n),
@@ -517,7 +533,11 @@ impl Retro {
                                     .flex()
                                     .justify_between()
                                     .child(
-                                        div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(white).child(g.name.clone()),
+                                        div()
+                                            .text_size(px(text::BODY.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(white)
+                                            .child(g.name.clone()),
                                     )
                                     .child(line(trf!("{} · {} playing", "{} · {} jogando", duration(g.ms), g.players), soft)),
                             )
@@ -570,13 +590,13 @@ impl Retro {
                                     .child(
                                         div()
                                             .truncate()
-                                            .text_size(px(14.))
+                                            .text_size(px(text::BODY.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(white)
                                             .child(song.title.clone()),
                                     )
                                     .when(!song.artist.is_empty(), |d| {
-                                        d.child(div().truncate().text_size(px(12.)).text_color(soft).child(song.artist.clone()))
+                                        d.child(div().truncate().text_size(px(text::CAPTION.0)).text_color(soft).child(song.artist.clone()))
                                     }),
                             )
                             .child(line(trf!("{}×", "{}×", song.n), soft))
@@ -606,14 +626,15 @@ impl Retro {
             }
             Slide::You => {
                 let me = y.me.clone();
-                let my_id = self.session.read(cx).me.id;
+                let my_id = self.session.read(cx).me().id;
                 let (my_name, face) = self.person(my_id, 72., cx);
                 let partner = me.partner.clone().map(|p| (self.person(p.user_id, 20., cx).0, p.ms));
                 let reaction = me.top_reaction.clone().map(|r| (self.emoji(&r.emoji, 22., cx), r.n));
                 let mut tiles: Vec<(SharedString, AnyElement)> = Vec::new();
                 let mut add = |title: SharedString, value: AnyElement| tiles.push((title, value));
-                let strong =
-                    |s: String| div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(white).child(s).into_any_element();
+                let strong = |s: String| {
+                    div().text_size(px(text::TITLE.0)).font_weight(FontWeight::SEMIBOLD).text_color(white).child(s).into_any_element()
+                };
                 add(
                     tr!("Your messages", "Suas mensagens").into(),
                     strong(match me.rank {
@@ -656,7 +677,7 @@ impl Retro {
                             .py(px(10.))
                             .rounded(px(radius::CARD))
                             .bg(white.opacity(0.08))
-                            .child(div().text_size(px(11.5)).text_color(soft).child(title))
+                            .child(div().text_size(px(text::SMALL.0)).text_color(soft).child(title))
                             .child(value)
                             .with_animation(
                                 ("you", i),
@@ -673,7 +694,7 @@ impl Retro {
                     .child(div().flex().items_center().gap(px(14.)).child(face).child(headline(my_name, white)))
                     .child(facts)
                     .when_some(me.first_message.clone(), |d, f| {
-                        d.child(div().max_w(px(520.)).text_size(px(12.5)).text_color(soft).child(trf!(
+                        d.child(div().max_w(px(520.)).text_size(px(text::SWATCH.0)).text_color(soft).child(trf!(
                             "Your first message of the year, on {}: “{}”",
                             "Sua primeira mensagem do ano, em {}: “{}”",
                             day_of_ms(f.at),
@@ -749,9 +770,11 @@ impl Render for Retro {
                 10.
             }))
         }));
+        // Over the year's colours, the keyboard's fill is a brighter wash of white.
+        let focus = move |s: gpui::StyleRefinement| s.bg(white.opacity(0.3));
         let nav = |id: &'static str, glyph: &'static str, enabled: bool| {
-            div()
-                .id(id)
+            keyboardable(div().id(id), focus)
+                .when(!enabled, |d| d.tab_stop(false))
                 .size(px(36.))
                 .flex()
                 .items_center()
@@ -798,13 +821,12 @@ impl Render for Retro {
                         nav("retro-back", "chevron-left", !first).when(!first, |d| d.on_click(cx.listener(|r, _, _, cx| r.step(-1, cx)))),
                     )
                     .child(
-                        div()
-                            .id("retro-close")
+                        keyboardable(div().id("retro-close"), focus)
                             .px(px(12.))
                             .py(px(6.))
                             .rounded_full()
                             .cursor_pointer()
-                            .text_size(px(12.))
+                            .text_size(px(text::CAPTION.0))
                             .text_color(white.opacity(0.6))
                             .hover(|s| s.text_color(gpui::white()))
                             .child(tr!("Close", "Fechar"))
@@ -826,7 +848,12 @@ fn column() -> gpui::Div {
 }
 
 fn kicker(s: &str, color: Hsla) -> gpui::Div {
-    div().font_family(crate::theme::MONO).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(color).child(s.to_uppercase())
+    div()
+        .font_family(crate::theme::MONO)
+        .text_size(px(text::CAPTION.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(color)
+        .child(s.to_uppercase())
 }
 
 fn headline(s: impl Into<SharedString>, color: Hsla) -> gpui::Div {
@@ -834,11 +861,11 @@ fn headline(s: impl Into<SharedString>, color: Hsla) -> gpui::Div {
 }
 
 fn line(s: impl Into<SharedString>, color: Hsla) -> gpui::Div {
-    div().text_size(px(14.)).text_color(color).child(s.into())
+    div().text_size(px(text::BODY.0)).text_color(color).child(s.into())
 }
 
 fn fine(s: impl Into<SharedString>, color: Hsla) -> gpui::Div {
-    div().text_size(px(11.)).text_color(color.opacity(0.45)).child(s.into())
+    div().text_size(px(text::LABEL.0)).text_color(color.opacity(0.45)).child(s.into())
 }
 
 /// A number counting up to `n` as it comes in.

@@ -23,8 +23,9 @@ static ENC: &[u8] = include_bytes!("../../assets/models/deepfilternet3/enc.onnx"
 static ERB_DEC: &[u8] = include_bytes!("../../assets/models/deepfilternet3/erb_dec.onnx");
 static DF_DEC: &[u8] = include_bytes!("../../assets/models/deepfilternet3/df_dec.onnx");
 
-// The export's `config.ini`.
-const SR: usize = 48_000;
+// The export's `config.ini`. The rate is the model's own, fixed by its training: the sound engine
+// has to run at it (`audio` checks).
+pub const SR: usize = 48_000;
 const FFT: usize = 960;
 /// One call's worth: the same 10 ms the processing module works in.
 pub const HOP: usize = 480;

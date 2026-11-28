@@ -4,8 +4,10 @@
 
 use super::composite::{self, Composition};
 use super::loopback::{self, Loopback};
+use super::pace::{FrameClock, PreviewTick};
 use super::rtc::VideoParams;
 use super::video::{self, FrameSlot};
+use super::worker::Worker;
 use super::yuv;
 use gpui::{RenderImage, SurfaceFrame};
 use libwebrtc::desktop_capturer::{
@@ -332,6 +334,8 @@ struct Staging {
 struct Scratch {
     bgra: Vec<u8>,
     full: Option<I420Buffer>,
+    /// The preview, scaled down in BGRA before it is converted.
+    preview: Vec<u8>,
 }
 
 impl Staging {
@@ -344,7 +348,8 @@ impl Staging {
         }
         self.frame = Some(encoder_frame(f.data(), f.stride(), (ew, eh), fit(ew, eh, resolution), self.nv12, &mut self.scratch));
         if std::mem::take(&mut self.want_preview) {
-            self.preview = Some(preview_frame(f.data(), w, h, f.stride(), self.preview_id, &mut self.preview_frames));
+            let (data, stride, id) = (f.data(), f.stride(), self.preview_id);
+            self.preview = Some(preview_frame(data, (w, h), stride, id, &mut self.scratch.preview, &mut self.preview_frames));
         }
     }
 }
@@ -410,7 +415,8 @@ enum Control {
 type Encoder = Arc<Mutex<Arc<AtomicBool>>>;
 
 pub struct ScreenCapture {
-    stop: Arc<AtomicBool>,
+    /// None when the system gave the capture no thread: `ended` from the start.
+    worker: Option<Worker>,
     pub source: NativeVideoSource,
     pub preview: Arc<FrameSlot>,
     pub choice: Mutex<ScreenChoice>,
@@ -429,25 +435,27 @@ impl ScreenCapture {
         let _rt = crate::core::runtime().enter();
         let source = NativeVideoSource::new(VideoResolution { width: w, height: h }, true);
         let preview = Arc::new(FrameSlot::default());
-        let stop = Arc::new(AtomicBool::new(false));
         let encoder = Encoder::default();
         let ended = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
-        let (src, prev, st, c, enc, end) = (source.clone(), preview.clone(), stop.clone(), choice.clone(), encoder.clone(), ended.clone());
-        std::thread::Builder::new()
-            .name("ciranda-screen".into())
-            .spawn(move || {
-                run(c, rx, src, prev, &st, enc, &end);
-                if !st.load(Ordering::Relaxed) {
-                    end.store(true, Ordering::Relaxed);
-                }
-            })
-            .ok();
-        super::replay::sharing(true);
+        let (src, prev, c, enc, end) = (source.clone(), preview.clone(), choice.clone(), encoder.clone(), ended.clone());
+        let worker = Worker::spawn("ciranda-screen", move |stop| {
+            run(c, rx, src, prev, stop, enc, &end);
+            if !stop.load(Ordering::Relaxed) {
+                end.store(true, Ordering::Relaxed);
+            }
+        });
+        match &worker {
+            Ok(_) => super::replay::sharing(true),
+            Err(e) => {
+                log::error!("no thread for the screen capture: {e}");
+                ended.store(true, Ordering::Relaxed);
+            }
+        }
         let sound = loopback_for(&choice).map(Loopback::start);
         let sound_source = sound.as_ref().map(|l| l.source.clone());
         ScreenCapture {
-            stop,
+            worker: worker.ok(),
             source,
             preview,
             choice: Mutex::new(choice),
@@ -513,7 +521,7 @@ impl ScreenCapture {
     }
 
     pub fn stop(&self) {
-        if !self.stop.swap(true, Ordering::Relaxed) {
+        if self.worker.as_ref().is_some_and(Worker::stop) {
             super::replay::sharing(false);
         }
         *self.sound.lock() = None;
@@ -623,9 +631,10 @@ fn run(
             })
         });
         let started = Instant::now();
-        let mut preview_at = Instant::now() - Duration::from_secs(1);
+        // Your own preview at a few frames a second is enough.
+        let mut previews = PreviewTick::new(Duration::from_millis(200));
+        let mut clock = FrameClock::new(choice.fps);
         loop {
-            let tick = Instant::now();
             if stop.load(Ordering::Relaxed) {
                 break 'outer;
             }
@@ -646,9 +655,7 @@ fn run(
                 st.resolution = Some(choice.resolution);
                 st.preview_id = preview.id;
                 st.nv12 = nv12_for(&encoder);
-                // Your own preview at a few frames a second is enough, and none while nobody sees it.
-                if !video::window_hidden() && preview_at.elapsed() > Duration::from_millis(200) {
-                    preview_at = Instant::now();
+                if previews.due(&preview) {
                     st.want_preview = true;
                 }
             }
@@ -666,10 +673,8 @@ fn run(
                 preview.put(frame);
             }
             drop(st);
-            let frame = Duration::from_secs_f64(1. / choice.fps.max(1) as f64);
-            if let Some(rest) = frame.checked_sub(tick.elapsed()) {
-                std::thread::sleep(rest);
-            }
+            clock.set_fps(choice.fps);
+            clock.wait();
         }
     }
 }
@@ -729,14 +734,15 @@ pub(super) fn preview_size(w: u32, h: u32, max_w: u32) -> (u32, u32) {
     (tw, (h as u64 * tw as u64 / w.max(1) as u64).max(1) as u32)
 }
 
-/// Your own share, small: 640 px wide at most, as stream `id` of the window.
-fn preview_frame(data: &[u8], w: u32, h: u32, stride: u32, id: u64, frames: &mut video::Scratch) -> SurfaceFrame {
+/// Your own share, small: 640 px wide at most, as stream `id` of the window. `bgra` is kept by
+/// the caller for the scaled picture on its way to I420.
+fn preview_frame(data: &[u8], (w, h): (u32, u32), stride: u32, id: u64, bgra: &mut Vec<u8>, frames: &mut video::Scratch) -> SurfaceFrame {
     let (tw, th) = preview_size(w, h, 640);
-    let mut bgra = vec![0u8; (tw * th * 4) as usize];
-    yuv::scale_bgra(data, stride, w, h, &mut bgra, tw, th);
+    bgra.resize((tw * th * 4) as usize, 0);
+    yuv::scale_bgra(data, stride, w, h, bgra, tw, th);
     let [(_, sy), (_, su), (_, sv)] = yuv::i420_layout(tw, th);
     frames
-        .i420(id, tw, th, |y, u, v| yuv_helper::argb_to_i420(&bgra, tw * 4, y, sy as u32, u, su as u32, v, sv as u32, tw as i32, th as i32))
+        .i420(id, tw, th, |y, u, v| yuv_helper::argb_to_i420(bgra, tw * 4, y, sy as u32, u, su as u32, v, sv as u32, tw as i32, th as i32))
 }
 
 fn bgra_preview(data: &[u8], w: u32, h: u32, stride: u32, max_w: u32) -> Arc<RenderImage> {
@@ -766,7 +772,7 @@ mod tests {
     fn the_preview_is_small_and_has_the_colours_sent() {
         let (w, h) = (1920, 1080);
         let bgra = [40u8, 120, 200, 0].repeat((w * h) as usize);
-        let frame = preview_frame(&bgra, w, h, w * 4, 5, &mut video::Scratch::default());
+        let frame = preview_frame(&bgra, (w, h), w * 4, 5, &mut Vec::new(), &mut video::Scratch::default());
         assert_eq!((frame.id(), frame.width(), frame.height()), (5, 640, 360));
         let EncoderFrame::I420(sent) = encoder_frame(&bgra, w * 4, (w, h), (640, 360), false, &mut Scratch::default()) else {
             panic!("a scaled frame is I420");

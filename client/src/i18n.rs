@@ -27,19 +27,14 @@ pub fn set(lang: Lang) {
     CURRENT.store(lang as u8, Ordering::Relaxed);
 }
 
-/// The `language` setting: "en", "pt", or empty to follow the system.
-pub fn resolve(setting: &str) -> Lang {
-    match setting {
-        "en" => Lang::En,
-        "pt" => Lang::Pt,
-        _ => system(),
-    }
-}
-
-pub fn code(lang: Lang) -> &'static str {
-    match lang {
-        Lang::En => "en",
-        Lang::Pt => "pt",
+/// The language the `language` setting picks. Also takes the setting's name in the file ("en",
+/// "pt", or empty to follow the system).
+pub fn resolve(setting: impl Into<crate::core::settings::Language>) -> Lang {
+    use crate::core::settings::Language;
+    match setting.into() {
+        Language::En => Lang::En,
+        Language::Pt => Lang::Pt,
+        Language::System => system(),
     }
 }
 

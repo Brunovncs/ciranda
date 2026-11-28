@@ -4,13 +4,13 @@
 //! leaves the composition running as it was left.
 
 use super::picker::Picker;
-use super::sidebar::{Menu, MenuEntry};
 use crate::media::composite::{self, Composition, Crop, Handle, Layout, Rect};
 use crate::media::video::Tile;
 use crate::media::voice::Voice;
 use crate::prefs::set_prefs;
-use crate::theme::{current, px, radius};
+use crate::theme::{current, px, radius, text};
 use crate::ui::overlay::{self, Dismiss, dialog_card};
+use crate::ui::overlay::{Menu, MenuEntry};
 use crate::widgets::*;
 use gpui::{
     App, AppContext, Bounds, Context, CursorStyle, DispatchPhase, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
@@ -199,9 +199,10 @@ impl Composer {
         let this = cx.entity().downgrade();
         let entry = |glyph: &'static str, text: SharedString, danger: bool, f: MenuAction| {
             let this: WeakEntity<Composer> = this.clone();
-            MenuEntry::item(glyph, text, danger, move |window, cx| {
+            MenuEntry::item(glyph, text, move |window, cx| {
                 let _ = this.update(cx, |c, cx| f(c, window, cx));
             })
+            .danger_if(danger)
         };
         let mut items = Vec::new();
         if let Some(l) = picked {
@@ -407,7 +408,7 @@ impl Render for Composer {
                     .px(px(6.))
                     .py(px(2.))
                     .bg(color)
-                    .text_size(px(11.5))
+                    .text_size(px(text::SMALL.0))
                     .text_color(t.on_accent)
                     .child(tag),
             );

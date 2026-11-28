@@ -3,8 +3,10 @@
 //! that works in RGBA), then into a WebRTC video source and into your own preview, which the GPU
 //! draws mirrored.
 
-use super::background::{Backdrop, Compositor, Segmenter};
+use super::background::{Backdrop, Compositor, MaskScratch, Segmenter};
+use super::pace::PreviewTick;
 use super::video::{self, FrameSlot};
+use super::worker::Worker;
 use super::yuv::{self, Packed};
 use crate::core::settings::Background;
 use gpui::SurfaceFrame;
@@ -153,10 +155,12 @@ pub fn borrow(device: &str) -> Result<Arc<Tap>, bool> {
 }
 
 pub struct Capture {
-    stop: Arc<AtomicBool>,
+    /// None when the system gave the capture no thread: `error` says so from the start.
+    worker: Option<Worker>,
     pub source: NativeVideoSource,
     pub preview: Arc<FrameSlot>,
-    background: Arc<Mutex<Background>>,
+    /// Shared rather than copied: the capture looks at it every frame.
+    background: Arc<Mutex<Arc<Background>>>,
     pub error: Arc<Mutex<Option<String>>>,
     pub tap: Arc<Tap>,
 }
@@ -178,8 +182,7 @@ impl Capture {
         let _rt = crate::core::runtime().enter();
         let source = NativeVideoSource::new(VideoResolution { width: WIDTH, height: HEIGHT }, false);
         let preview = Arc::new(FrameSlot::default());
-        let stop = Arc::new(AtomicBool::new(false));
-        let background = Arc::new(Mutex::new(background));
+        let background = Arc::new(Mutex::new(Arc::new(background)));
         let error = Arc::new(Mutex::new(None));
         let tap = Arc::new(Tap::default());
         let give_up = Arc::new(AtomicBool::new(false));
@@ -192,44 +195,47 @@ impl Capture {
             }
             *holder = Some(Holder { device: device.to_string(), tap: tap.clone(), lends, give_up: give_up.clone() });
         }
-        let (src, prev, st, bg, err, device, tp) =
-            (source.clone(), preview.clone(), stop.clone(), background.clone(), error.clone(), device.to_string(), tap.clone());
-        std::thread::Builder::new()
-            .name("ciranda-camera".into())
-            .spawn(move || {
-                // A panic in here would otherwise leave the camera "in use" by a capture that is
-                // gone, with nothing said: it ends the capture like any other failure.
-                let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run(&device, src, prev, st, bg, &tp, lends.then_some(&give_up))
-                }))
-                .unwrap_or_else(|_| Err(anyhow::anyhow!(tr!("The camera stopped unexpectedly.", "A câmera parou de repente."))));
-                tp.ended.store(true, Ordering::Relaxed);
-                let mut holder = HOLDER.lock();
-                if holder.as_ref().is_some_and(|h| Arc::ptr_eq(&h.tap, &tp)) {
-                    *holder = None;
-                }
-                drop(holder);
-                if let Err(e) = out {
-                    log::warn!("camera: {e}");
-                    *err.lock() = Some(e.to_string());
-                }
-            })
-            .ok();
-        Capture { stop, source, preview, background, error, tap }
+        let (src, prev, bg, err, device, tp) =
+            (source.clone(), preview.clone(), background.clone(), error.clone(), device.to_string(), tap.clone());
+        let worker = Worker::spawn("ciranda-camera", move |stop| {
+            // A panic in here would otherwise leave the camera "in use" by a capture that is
+            // gone, with nothing said: it ends the capture like any other failure.
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run(&device, src, prev, stop, bg, &tp, lends.then_some(&give_up))
+            }))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!(tr!("The camera stopped unexpectedly.", "A câmera parou de repente."))));
+            let_go(&tp, &err, out);
+        });
+        if let Err(e) = &worker {
+            log::error!("no thread for the camera: {e}");
+            let_go(&tap, &error, Err(anyhow::anyhow!(tr!("The camera could not start.", "A câmera não conseguiu iniciar."))));
+        }
+        Capture { worker: worker.ok(), source, preview, background, error, tap }
     }
 
     pub fn set_background(&self, bg: Background) {
-        *self.background.lock() = bg;
+        *self.background.lock() = Arc::new(bg);
     }
 
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        if let Some(w) = &self.worker {
+            w.stop();
+        }
     }
 }
 
-impl Drop for Capture {
-    fn drop(&mut self) {
-        self.stop();
+/// The end of a capture, however it went: the camera is free for another, and a failure is kept
+/// for whoever shows it.
+fn let_go(tap: &Arc<Tap>, error: &Mutex<Option<String>>, out: anyhow::Result<()>) {
+    tap.ended.store(true, Ordering::Relaxed);
+    let mut holder = HOLDER.lock();
+    if holder.as_ref().is_some_and(|h| Arc::ptr_eq(&h.tap, tap)) {
+        *holder = None;
+    }
+    drop(holder);
+    if let Err(e) = out {
+        log::warn!("camera: {e}");
+        *error.lock() = Some(e.to_string());
     }
 }
 
@@ -449,11 +455,10 @@ struct Masker {
     idle: Arc<AtomicBool>,
     /// The last frame the model was handed, back for the next to be copied into.
     spare: Arc<Mutex<Option<Vec<u8>>>>,
-    mask: Arc<Mutex<Option<Timed>>>,
+    /// The newest mask, how long the model took for it, and whether it came since the last look.
+    /// The model's thread swaps its next one in, so neither side allocates one per frame.
+    mask: Arc<Mutex<(Vec<f32>, Duration, bool)>>,
 }
-
-/// A mask and how long the model took for it.
-type Timed = (Vec<f32>, Duration);
 
 impl Masker {
     fn start(seg: &'static Segmenter) -> std::io::Result<Masker> {
@@ -461,16 +466,22 @@ impl Masker {
         let (frames, rx) = sync_channel::<Vec<u8>>(0);
         let idle = Arc::new(AtomicBool::new(false));
         let spare = Arc::new(Mutex::new(None));
-        let mask = Arc::new(Mutex::new(None));
+        let mask = Arc::new(Mutex::new((Vec::new(), Duration::ZERO, false)));
         let (out, waiting, returned) = (mask.clone(), idle.clone(), spare.clone());
         std::thread::Builder::new().name("ciranda-segment".into()).spawn(move || {
+            let mut scratch = MaskScratch::default();
+            let mut made = Vec::new();
             loop {
                 waiting.store(true, Ordering::Release);
                 let Ok(rgba) = rx.recv() else { break };
                 waiting.store(false, Ordering::Relaxed);
                 let t = Instant::now();
-                match seg.mask(&rgba, WIDTH as usize, HEIGHT as usize) {
-                    Ok(m) => *out.lock() = Some((m, t.elapsed())),
+                match seg.mask(&rgba, WIDTH as usize, HEIGHT as usize, &mut scratch, &mut made) {
+                    Ok(()) => {
+                        let mut m = out.lock();
+                        std::mem::swap(&mut m.0, &mut made);
+                        (m.1, m.2) = (t.elapsed(), true);
+                    }
                     Err(e) => log::debug!("segmentation: {e}"),
                 }
                 *returned.lock() = Some(rgba);
@@ -497,8 +508,12 @@ impl Masker {
         }
     }
 
-    fn take(&self) -> Option<Timed> {
-        self.mask.lock().take()
+    /// Hands the newest mask, and how long it took, to `f` if one came since the last.
+    fn take_new(&self, f: impl FnOnce(&[f32], Duration)) {
+        let mut m = self.mask.lock();
+        if std::mem::take(&mut m.2) {
+            f(&m.0, m.1);
+        }
     }
 }
 
@@ -578,16 +593,14 @@ enum Read {
 /// ever comes back.
 struct Reader {
     frames: Option<Receiver<Read>>,
-    stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    worker: Option<Worker>,
 }
 
 impl Reader {
     fn start(device: &str) -> anyhow::Result<Reader> {
         let (tx, frames) = sync_channel(1);
-        let stop = Arc::new(AtomicBool::new(false));
-        let (st, device) = (stop.clone(), device.to_string());
-        let thread = std::thread::Builder::new().name("ciranda-camera-read".into()).spawn(move || {
+        let device = device.to_string();
+        let worker = Worker::spawn("ciranda-camera-read", move |stop| {
             let mut cam = match open(&device) {
                 Ok(c) => c,
                 Err(e) => {
@@ -598,7 +611,7 @@ impl Reader {
             if tx.send(Read::Opened(cam.info().human_name())).is_err() {
                 return;
             }
-            while !st.load(Ordering::Relaxed) {
+            while !stop.load(Ordering::Relaxed) {
                 let read = match cam.frame() {
                     Ok(f) => Read::Frame(f),
                     Err(e) => Read::Bad(e.into()),
@@ -613,7 +626,7 @@ impl Reader {
                 }
             }
         })?;
-        Ok(Reader { frames: Some(frames), stop, thread: Some(thread) })
+        Ok(Reader { frames: Some(frames), worker: Some(worker) })
     }
 
     /// The next read within `limit`, checking `cancel` every few hundred milliseconds: `Ok(None)`
@@ -637,15 +650,12 @@ impl Reader {
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        if let Some(w) = &self.worker {
+            w.stop();
+        }
         // No one listening: a reader waiting to hand over a frame gives up at once.
         drop(self.frames.take());
-        let Some(thread) = self.thread.take() else { return };
-        let until = Instant::now() + CLOSE_LIMIT;
-        while !thread.is_finished() && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        if !thread.is_finished() {
+        if self.worker.as_mut().is_some_and(|w| !w.join_for(CLOSE_LIMIT)) {
             log::warn!("camera: the device did not let go; leaving it behind");
         }
     }
@@ -655,8 +665,8 @@ fn run(
     device: &str,
     source: NativeVideoSource,
     preview: Arc<FrameSlot>,
-    stop: Arc<AtomicBool>,
-    background: Arc<Mutex<Background>>,
+    stop: &AtomicBool,
+    background: Arc<Mutex<Arc<Background>>>,
     tap: &Arc<Tap>,
     give_up: Option<&Arc<AtomicBool>>,
 ) -> anyhow::Result<()> {
@@ -692,10 +702,11 @@ fn run(
     let mut compositor = Compositor::new();
     let mut masker: Option<Masker> = None;
     let mut offered = Instant::now() - MASK_EVERY;
-    let mut picture_for: Option<(Background, Vec<u8>)> = None;
+    let mut picture_for: Option<(Arc<Background>, Vec<u8>)> = None;
     // Only filled while a background is replaced.
     let mut rgba = Vec::new();
     let mut frames = video::Scratch::default();
+    let mut previews = PreviewTick::new(Duration::ZERO);
     let mut pacer = Pacer::new(FPS);
     let mut meter = Meter::new();
     let started = Instant::now();
@@ -728,19 +739,23 @@ fn run(
         bad = 0;
 
         let bg = background.lock().clone();
-        let seg = segmenter().filter(|_| !matches!(bg, Background::None));
+        let seg = segmenter().filter(|_| !matches!(*bg, Background::None));
         if let Some(seg) = seg {
             // The model and the blend work in RGBA; the frame goes there and back only now.
             meter.time(3, || i420_to_rgba(&i420, &mut rgba));
             let (mw, mh) = seg.input_size();
             if !compositor.has_mask() {
                 // The first frame waits for its mask, so the room never shows unreplaced.
-                if let Ok(mask) = meter.time(1, || seg.mask(&rgba, WIDTH as usize, HEIGHT as usize)) {
+                let mut mask = Vec::new();
+                let made = meter.time(1, || seg.mask(&rgba, WIDTH as usize, HEIGHT as usize, &mut MaskScratch::default(), &mut mask));
+                if made.is_ok() {
                     compositor.update_mask(&mask, mw, mh);
                 }
-            } else if let Some((mask, took)) = masker.as_ref().and_then(Masker::take) {
-                meter.add(1, took);
-                compositor.update_mask(&mask, mw, mh);
+            } else if let Some(m) = &masker {
+                m.take_new(|mask, took| {
+                    meter.add(1, took);
+                    compositor.update_mask(mask, mw, mh);
+                });
             }
             if offered.elapsed() >= MASK_EVERY {
                 if masker.is_none() {
@@ -750,11 +765,11 @@ fn run(
                     offered = Instant::now();
                 }
             }
-            let backdrop = match &bg {
+            let backdrop = match &*bg {
                 Background::Blur { strength } => Some(Backdrop::Blur((*strength).clamp(2, 30))),
                 other => {
-                    if picture_for.as_ref().is_none_or(|p| &p.0 != other) {
-                        picture_for = picture(other, WIDTH, HEIGHT).map(|p| (other.clone(), p));
+                    if picture_for.as_ref().is_none_or(|p| *p.0 != *other) {
+                        picture_for = picture(other, WIDTH, HEIGHT).map(|p| (bg.clone(), p));
                     }
                     picture_for.as_ref().map(|p| Backdrop::Image(&p.1))
                 }
@@ -777,7 +792,7 @@ fn run(
         tap.put(&vf.buffer);
         meter.sent += 1;
         // The encoder only reads the frame, so the preview can be made from it meanwhile.
-        if !video::window_hidden() && preview.watched() {
+        if previews.due(&preview) {
             let frame = meter.time(4, || preview_frame(&vf.buffer, preview.id, &mut frames));
             preview.put(frame);
         }
@@ -974,7 +989,7 @@ mod tests {
 
     #[test]
     fn a_camera_gone_quiet_is_given_up_on() {
-        let reader = |rx| Reader { frames: Some(rx), stop: Arc::default(), thread: None };
+        let reader = |rx| Reader { frames: Some(rx), worker: None };
         // Nothing comes: an error once the limit passes, not a wait for ever.
         let (tx, rx) = sync_channel::<Read>(1);
         let started = Instant::now();

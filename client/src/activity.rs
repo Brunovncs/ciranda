@@ -14,7 +14,7 @@ use std::time::Duration;
 const EVERY: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
-struct Playing(Option<String>);
+pub(crate) struct Playing(Option<String>);
 
 impl Global for Playing {}
 

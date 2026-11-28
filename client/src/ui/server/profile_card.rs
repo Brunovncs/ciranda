@@ -5,7 +5,7 @@
 use super::ServerView;
 use crate::core::types::*;
 use crate::session::Session;
-use crate::theme::{Theme, current, px, radius};
+use crate::theme::{Theme, current, px, radius, text};
 use crate::ui::overlay::{self, Dismiss, dialog_card};
 use crate::widgets::*;
 use gpui::prelude::FluentBuilder;
@@ -67,10 +67,10 @@ impl ProfileCard {
 
     fn facts(&self, cx: &App) -> Facts {
         let s = self.session.read(cx);
-        let me = s.me.id == self.user;
-        let user = if me { Some(&s.me) } else { s.users.get(&self.user) };
+        let me = s.me().id == self.user;
+        let user = if me { Some(s.me()) } else { s.users().get(&self.user) };
         let voice = s
-            .rosters
+            .rosters()
             .iter()
             .find(|(_, roster)| roster.iter().any(|m| m.user_id == self.user))
             .and_then(|(id, _)| s.channel(*id))
@@ -81,7 +81,7 @@ impl ProfileCard {
             nickname: user.map(|u| u.nickname.clone()),
             role: user.map(|u| u.role),
             joined: user.filter(|u| u.created_at > 0).map(|u| crate::ui::settings::profile::joined(u.created_at)),
-            online: me || s.online.contains(&self.user),
+            online: me || s.online().contains(&self.user),
             voice,
             blocked: s.blocked.contains(&self.user),
             name_fx: user.and_then(|u| u.name_fx.clone()),
@@ -134,8 +134,8 @@ impl ProfileCard {
                 )
             });
         if let Some(image) = image {
-            let name = f.name.clone();
-            frame = frame
+            let (name, fill) = (f.name.clone(), t.accent_soft);
+            frame = keyboardable(frame, move |s| s.bg(fill))
                 .cursor_pointer()
                 .tooltip(tip(tr!("See the picture", "Ver a foto"), t))
                 .on_click(cx.listener(move |this, _, window, cx| this.show_picture(image.clone(), name.clone(), window, cx)));
@@ -156,9 +156,9 @@ impl ProfileCard {
                 .flex_col()
                 .min_w(px(0.))
                 .gap(px(1.))
-                .child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text3).child(title.into()))
-                .child(div().text_size(px(13.)).text_color(t.text).child(value.into()))
-                .when_some(note, |d, n| d.child(div().text_size(px(12.)).text_color(t.text2).child(n))),
+                .child(div().text_size(px(text::LABEL.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text3).child(title.into()))
+                .child(div().text_size(px(text::CONTROL.0)).text_color(t.text).child(value.into()))
+                .when_some(note, |d, n| d.child(div().text_size(px(text::CAPTION.0)).text_color(t.text2).child(n))),
         )
     }
 }
@@ -168,7 +168,7 @@ impl gpui::Render for ProfileCard {
         let t = current();
         let f = self.facts(cx);
         let user = self.user;
-        let image = self.session.update(cx, |s, cx| s.avatar(user, cx));
+        let image = self.session.read(cx).avatar(user);
 
         let rank = match f.role {
             Some(Role::Owner) => Some(("crown", tr!("Owner of the server", "Dono do servidor"), t.caution)),
@@ -203,7 +203,9 @@ impl gpui::Render for ProfileCard {
                         d.child(div().id("profile-rank").child(icon(glyph, 15., color)).tooltip(tip(text, &t)))
                     }),
             )
-            .when_some(f.nickname.clone(), |d, n| d.child(div().truncate().text_size(px(13.)).text_color(t.text2).child(format!("@{n}"))));
+            .when_some(f.nickname.clone(), |d, n| {
+                d.child(div().truncate().text_size(px(text::CONTROL.0)).text_color(t.text2).child(format!("@{n}")))
+            });
 
         let facts = div()
             .mx(px(12.))
@@ -275,16 +277,12 @@ impl gpui::Render for ProfileCard {
                 })
         };
 
-        div()
+        popover(&t)
             .id("profile-card")
             .w(px(WIDTH))
             .flex()
             .flex_col()
             .rounded(px(radius::PANE + 2.))
-            .bg(t.popover)
-            .border_1()
-            .border_color(t.stroke_strong)
-            .shadow_lg()
             .overflow_hidden()
             .occlude()
             // Their colour, dimmed, so the initials on it in full stand out from it. Rounded itself:

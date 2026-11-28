@@ -4,13 +4,12 @@
 //! Core Audio process tap of every process but Ciranda. On Linux, the monitor of PulseAudio's
 //! (or PipeWire's) default output, which has no way to leave one program out: the call is in it.
 
-use libwebrtc::audio_frame::AudioFrame;
+use super::audio::{self, RATE};
+use super::worker::Worker;
 use libwebrtc::audio_source::AudioSourceOptions;
 use libwebrtc::audio_source::native::NativeAudioSource;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub const RATE: u32 = 48_000;
 pub const CHANNELS: u32 = 2;
 /// The start of the name of the device a share's sound is taken through on macOS, which is no
 /// microphone to offer.
@@ -57,8 +56,9 @@ pub enum Mode {
     Only(u32),
 }
 
+/// Captures for as long as it lives.
 pub struct Loopback {
-    stop: Arc<AtomicBool>,
+    _worker: Option<Worker>,
     pub source: NativeAudioSource,
 }
 
@@ -77,20 +77,52 @@ impl Loopback {
     /// Captures into a source that already exists, so a share whose sound changes keeps the
     /// same track and needs no new negotiation.
     pub fn feeding(mode: Mode, source: NativeAudioSource) -> Loopback {
-        let stop = Arc::new(AtomicBool::new(false));
-        let (s, st) = (source.clone(), stop.clone());
-        std::thread::Builder::new().name("ciranda-loopback".into()).spawn(move || imp::run(mode, &s, &st)).ok();
-        Loopback { stop, source }
+        let s = source.clone();
+        let worker = Worker::spawn("ciranda-loopback", move |stop| imp::run(mode, &s, stop));
+        if let Err(e) = &worker {
+            // The share goes on without its sound.
+            log::error!("no thread for the share's sound: {e}");
+        }
+        Loopback { _worker: worker.ok(), source }
     }
 }
 
-impl Drop for Loopback {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+/// Runs `once` (one capture, until `stop` or an error) until `stop`. A capture ends whenever the
+/// system invalidates it (the output device changed or went to sleep, the sound service
+/// restarted); it is started again, sooner after one that ran a good while than after one that
+/// failed straight away, so the share does not go silent for the rest of it.
+fn keep_capturing(stop: &AtomicBool, mut once: impl FnMut() -> anyhow::Result<()>) {
+    use std::time::{Duration, Instant};
+    const RETRY_MIN: Duration = Duration::from_millis(500);
+    const RETRY_MAX: Duration = Duration::from_secs(8);
+    let mut wait = RETRY_MIN;
+    let mut warned = false;
+    while !stop.load(Ordering::Relaxed) {
+        let started = Instant::now();
+        let result = once();
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if started.elapsed() > Duration::from_secs(10) {
+            wait = RETRY_MIN;
+        }
+        match result {
+            Err(e) if !std::mem::replace(&mut warned, true) => {
+                log::warn!("system sound for the share stopped ({e}); starting it again")
+            }
+            Err(e) => log::debug!("system sound for the share: {e}"),
+            Ok(()) => {}
+        }
+        let until = Instant::now() + wait;
+        while Instant::now() < until && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        wait = (wait * 2).min(RETRY_MAX);
     }
 }
 
 /// Sends 10 ms frames of interleaved stereo i16 to the source, buffering the remainder.
+#[derive(Default)]
 struct Framer {
     pending: Vec<i16>,
     /// Zeros for the packets Windows marks silent, kept rather than made for each.
@@ -104,13 +136,7 @@ impl Framer {
         let frame = (RATE / 100 * CHANNELS) as usize;
         let mut sent = 0;
         while self.pending.len() - sent >= frame {
-            let f = AudioFrame {
-                data: (&self.pending[sent..sent + frame]).into(),
-                sample_rate: RATE,
-                num_channels: CHANNELS,
-                samples_per_channel: RATE / 100,
-            };
-            let _ = futures::executor::block_on(source.capture_frame(&f));
+            audio::send_pcm(source, &self.pending[sent..sent + frame], CHANNELS);
             sent += frame;
         }
         self.pending.drain(..sent);
@@ -128,7 +154,7 @@ impl Framer {
 mod imp {
     use super::*;
     use parking_lot::{Condvar, Mutex};
-    use std::time::{Duration, Instant};
+    use std::sync::Arc;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
     use windows::Win32::Media::Audio::*;
     use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0};
@@ -149,41 +175,13 @@ mod imp {
         }
     }
 
-    /// Captures until `stop`. The loopback ends whenever Windows invalidates it (the output device
-    /// changed or went to sleep, the audio service restarted); it is started again, sooner after
-    /// one that ran a good while than after one that failed straight away, so the share does not
-    /// go silent for the rest of it.
+    /// Captures until `stop`, starting the loopback again whenever Windows invalidates it.
     pub fn run(mode: Mode, source: &NativeAudioSource, stop: &AtomicBool) {
-        const RETRY_MIN: Duration = Duration::from_millis(500);
-        const RETRY_MAX: Duration = Duration::from_secs(8);
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
-        let mut framer = Framer { pending: Vec::new(), silence: Vec::new() };
-        let mut wait = RETRY_MIN;
-        let mut warned = false;
-        while !stop.load(Ordering::Relaxed) {
-            let started = Instant::now();
-            let result = unsafe { capture(mode, source, stop, &mut framer) };
-            if stop.load(Ordering::Relaxed) {
-                break;
-            }
-            if started.elapsed() > Duration::from_secs(10) {
-                wait = RETRY_MIN;
-            }
-            match result {
-                Err(e) if !std::mem::replace(&mut warned, true) => {
-                    log::warn!("system sound for the share stopped ({e}); starting it again")
-                }
-                Err(e) => log::debug!("system sound for the share: {e}"),
-                Ok(()) => {}
-            }
-            let until = Instant::now() + wait;
-            while Instant::now() < until && !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            wait = (wait * 2).min(RETRY_MAX);
-        }
+        let mut framer = Framer::default();
+        keep_capturing(stop, || unsafe { capture(mode, source, stop, &mut framer) });
         unsafe { CoUninitialize() };
     }
 
@@ -316,41 +314,16 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use super::*;
-    use crate::media::audio;
     use cpal::traits::{DeviceTrait, StreamTrait};
     use rtrb::RingBuffer;
-    use std::time::{Duration, Instant};
+    use std::sync::Arc;
+    use std::time::Duration;
 
-    /// Captures until `stop`, starting again (with the same backoff as Windows) whenever the
-    /// device goes away: the output changed, the sound server restarted.
+    /// Captures until `stop`, starting again whenever the device goes away: the output changed,
+    /// the sound server restarted.
     pub fn run(_mode: Mode, source: &NativeAudioSource, stop: &AtomicBool) {
-        const RETRY_MIN: Duration = Duration::from_millis(500);
-        const RETRY_MAX: Duration = Duration::from_secs(8);
-        let mut framer = Framer { pending: Vec::new(), silence: Vec::new() };
-        let mut wait = RETRY_MIN;
-        let mut warned = false;
-        while !stop.load(Ordering::Relaxed) {
-            let started = Instant::now();
-            let result = capture(source, stop, &mut framer);
-            if stop.load(Ordering::Relaxed) {
-                break;
-            }
-            if started.elapsed() > Duration::from_secs(10) {
-                wait = RETRY_MIN;
-            }
-            match result {
-                Err(e) if !std::mem::replace(&mut warned, true) => {
-                    log::warn!("system sound for the share stopped ({e}); starting it again")
-                }
-                Err(e) => log::debug!("system sound for the share: {e}"),
-                Ok(()) => {}
-            }
-            let until = Instant::now() + wait;
-            while Instant::now() < until && !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            wait = (wait * 2).min(RETRY_MAX);
-        }
+        let mut framer = Framer::default();
+        keep_capturing(stop, || capture(source, stop, &mut framer));
     }
 
     /// One run: until `stop`, or the device fails. The device's callback only copies into a
@@ -388,27 +361,23 @@ mod imp {
         )?;
         stream.play()?;
         let mut resampler = audio::Resampler::new(rate, RATE, CHANNELS as usize);
-        let (mut stereo, mut resampled, mut pcm) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut raw, mut stereo, mut resampled, mut pcm) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         while !stop.load(Ordering::Relaxed) {
             anyhow::ensure!(!lost.load(Ordering::Relaxed), "the sound device went away");
             std::thread::sleep(Duration::from_millis(10));
             let n = taken.slots() / channels * channels;
             let Ok(chunk) = taken.read_chunk(n) else { continue };
+            raw.clear();
+            let (a, b) = chunk.as_slices();
+            raw.extend_from_slice(a);
+            raw.extend_from_slice(b);
+            chunk.commit_all();
             stereo.clear();
-            let mut samples = chunk.into_iter();
-            for _ in 0..n / channels {
-                let l = samples.next().unwrap_or(0.);
-                let r = if channels > 1 { samples.next().unwrap_or(0.) } else { l };
-                for _ in 2..channels {
-                    samples.next();
-                }
-                stereo.extend([l, r]);
-            }
-            drop(samples);
+            stereo.extend(raw.chunks_exact(channels).flat_map(audio::decode::upmix));
             resampled.clear();
             resampler.process(&stereo, &mut resampled);
             pcm.clear();
-            pcm.extend(resampled.iter().map(|s| (s.clamp(-1., 1.) * 32767.) as i16));
+            pcm.extend(resampled.iter().copied().map(audio::pcm::to_i16));
             if !pcm.is_empty() {
                 framer.push(source, &pcm);
             }

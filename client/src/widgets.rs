@@ -136,6 +136,191 @@ pub fn inert<E: Styled>(el: E) -> E {
     el.opacity(0.45).cursor_not_allowed()
 }
 
+/// The base of every hand-made clickable: an id, the pointer, `hover` as its fill under the
+/// pointer, and a stop for Tab (Enter and Space press it) that fills with the accent's soft tint
+/// under the keyboard. One with a look of its own for the keyboard sets it with `focus_visible`.
+pub fn pressable(id: impl Into<ElementId>, hover: Option<Hsla>, t: &Theme) -> Stateful<Div> {
+    let fill = t.accent_soft;
+    keyboardable(div().id(id.into()).cursor_pointer(), move |s| s.bg(fill)).when_some(hover, |d, h| d.hover(move |s| s.bg(h)))
+}
+
+/// A row in a list or a menu of choices: filled while it is the one picked, and under the
+/// pointer while it is not. Its height and contents are the caller's.
+pub fn list_row(id: impl Into<ElementId>, selected: bool, t: &Theme) -> Stateful<Div> {
+    pressable(id, (!selected).then_some(t.layer_hover), t)
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .px(px(10.))
+        .rounded(px(radius::INNER))
+        .when(selected, |d| d.bg(t.layer_hover))
+}
+
+/// A control with its label over it.
+pub fn field(name: impl Into<SharedString>, control: impl IntoElement, t: &Theme) -> Div {
+    div().flex().flex_col().gap(px(6.)).child(label(name, t)).child(control)
+}
+
+/// A group of things under their label: a grid of choices, a list of rows.
+pub fn group(name: impl Into<SharedString>, content: impl IntoElement, t: &Theme) -> Div {
+    div().flex().flex_col().gap(px(8.)).child(label(name, t)).child(content)
+}
+
+/// A note in a box tinted with `color`: a warning, an error, an outcome. `glyph` goes before it
+/// in the same colour.
+pub fn callout(color: Hsla, glyph: Option<&'static str>, text: impl Into<SharedString>, t: &Theme) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .gap(px(10.))
+        .px(px(12.))
+        .py(px(10.))
+        .rounded(px(radius::CONTROL))
+        .bg(t.tint(color))
+        .border_1()
+        .border_color(color.opacity(0.4))
+        .when_some(glyph, |d, g| d.child(icon(g, 16., color)))
+        .child(div().flex_1().min_w(px(0.)).child(body(text, t.text)))
+}
+
+/// A setting as a row: its title, with what it does (`caption`, as `widgets::caption` draws it)
+/// under it, and its control beside them.
+pub fn setting_row(title: impl Into<SharedString>, caption: Option<Div>, control: impl IntoElement, t: &Theme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .child(div().flex().flex_col().flex_1().min_w(px(0.)).gap(px(2.)).child(body(title, t.text)).children(caption))
+        .child(control)
+}
+
+/// A level's scale: from `min` to `max` in steps of `step`, read with `unit` after the number.
+/// `mark` ticks the track there (100% on a volume that goes past it), and with `warn` a level past
+/// the mark shows in the caution colour. `lowest` is what the lowest level reads as when it has a
+/// word of its own ("Off").
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Range {
+    pub min: f32,
+    pub max: f32,
+    pub step: f32,
+    pub unit: &'static str,
+    pub mark: Option<f32>,
+    pub warn: bool,
+    pub lowest: Option<&'static str>,
+}
+
+impl Range {
+    pub const fn new(min: f32, max: f32, step: f32, unit: &'static str) -> Range {
+        Range { min, max, step, unit, mark: None, warn: false, lowest: None }
+    }
+
+    /// A volume from silent to `max` percent, in fives, past 100% a warning.
+    pub const fn volume(max: f32) -> Range {
+        Range { mark: Some(100.), warn: true, ..Range::new(0., max, 5., "%") }
+    }
+
+    /// Where `value` sits along the track, 0..=1.
+    pub fn fraction(&self, value: f32) -> f32 {
+        if self.max <= self.min { 0. } else { ((value - self.min) / (self.max - self.min)).clamp(0., 1.) }
+    }
+
+    /// The level `f` of the way along the track, on a step.
+    pub fn at(&self, f: f32) -> f32 {
+        let v = self.min + f.clamp(0., 1.) * (self.max - self.min);
+        ((v / self.step).round() * self.step).clamp(self.min, self.max)
+    }
+
+    pub fn text(&self, value: f32) -> String {
+        match self.lowest {
+            Some(word) if value <= self.min => word.to_string(),
+            _ => format!("{value:.0}{}", self.unit),
+        }
+    }
+
+    fn warns(&self, value: f32) -> bool {
+        self.warn && self.mark.is_some_and(|m| value > m)
+    }
+}
+
+/// A level's two halves, for a caller that lays them out itself: its label with the value beside
+/// it, and its slider. `on_change` gets the new level, on a step.
+pub fn level_parts(
+    id: impl Into<ElementId>,
+    name: impl Into<SharedString>,
+    value: f32,
+    range: Range,
+    t: &Theme,
+    on_change: impl Fn(f32, &mut App) + 'static,
+) -> (Div, Stateful<Div>) {
+    let warn = range.warns(value);
+    let head = div().flex().justify_between().child(label(name, t)).child(mono(range.text(value), if warn { t.caution } else { t.text2 }));
+    let slider = Slider {
+        value: range.fraction(value),
+        mark: range.mark.map(|m| range.fraction(m)),
+        color: if warn { t.caution } else { t.accent },
+    };
+    (head, track(id, slider, t, move |f, cx| on_change(range.at(f), cx)))
+}
+
+/// A level with its label and value over its slider.
+pub fn level_slider(
+    id: impl Into<ElementId>,
+    name: impl Into<SharedString>,
+    value: f32,
+    range: Range,
+    t: &Theme,
+    on_change: impl Fn(f32, &mut App) + 'static,
+) -> Div {
+    let (head, slider) = level_parts(id, name, value, range, t, on_change);
+    div().flex().flex_col().gap(px(8.)).child(head).child(slider)
+}
+
+/// A bar filled `fraction` of the way in `color`, `height` tall. It is `relative`, so a marker can
+/// be laid over it.
+pub fn progress_bar(fraction: f32, height: f32, color: Hsla, t: &Theme) -> Div {
+    let round = px(height / 2.);
+    div()
+        .relative()
+        .h(px(height))
+        .rounded(round)
+        .bg(t.well)
+        .overflow_hidden()
+        .child(div().absolute().left_0().top_0().h_full().rounded(round).bg(color).w(gpui::relative(fraction.clamp(0., 1.))))
+}
+
+/// An icon on a small square of its own, `size` across.
+pub fn icon_tile(glyph: &'static str, size: f32, glyph_size: f32, color: Hsla, fill: Hsla) -> Div {
+    div()
+        .flex_none()
+        .size(px(size))
+        .rounded(px(radius::INNER))
+        .bg(fill)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(icon(glyph, glyph_size, color))
+}
+
+/// The surface of what floats over the window and holds still while it is open: a menu, a
+/// popover.
+pub fn popover(t: &Theme) -> Div {
+    div().rounded(px(radius::CONTROL + 2.)).bg(t.popover).border_1().border_color(t.stroke_strong).shadow_lg()
+}
+
+/// A size as people say it: "2 GB" and "25 MB" for the round limits, "3.4 MB" for a file.
+pub fn human_size(n: u64) -> String {
+    let one = |x: f64, unit: &str| {
+        let s = format!("{x:.1}");
+        format!("{} {unit}", s.strip_suffix(".0").unwrap_or(&s))
+    };
+    match n {
+        n if n >= 1 << 30 => one(n as f64 / (1u64 << 30) as f64, "GB"),
+        n if n >= 1 << 20 => one(n as f64 / (1 << 20) as f64, "MB"),
+        n if n >= 1 << 10 => format!("{} KB", n >> 10),
+        n => format!("{n} B"),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Primary,
@@ -294,11 +479,43 @@ pub fn chip(s: impl Into<SharedString>, color: Hsla) -> Div {
         .border_1()
         .border_dashed()
         .border_color(color.opacity(0.55))
-        .text_size(px(11.5))
-        .line_height(px(14.))
+        .text_size(px(text::SMALL.0))
+        .line_height(px(text::SMALL.1))
         .font_weight(FontWeight::MEDIUM)
         .text_color(color.opacity(0.9))
         .child(s.into())
+}
+
+/// Someone's rank on the server, as a chip.
+pub fn role_chip(role: crate::core::types::Role, t: &Theme) -> Div {
+    use crate::core::types::Role;
+    match role {
+        Role::Owner => chip(tr!("owner", "dono"), t.caution),
+        Role::Admin => chip(tr!("admin", "admin"), t.accent),
+        Role::Member => chip(tr!("member", "membro"), t.text2),
+    }
+}
+
+/// The red LIVE chip on someone sharing their screen. Over video it sits on a dark backdrop
+/// whatever the palette, so it takes a red light enough to read there.
+pub fn live_chip(t: &Theme, over_video: bool) -> Div {
+    chip(tr!("Live", "Ao vivo"), if over_video { gpui::rgb(0xff6b78).into() } else { t.critical })
+}
+
+/// What a place shows while it has nothing in it: a glyph on a disc, a heading and a line saying
+/// why or what to do, centred in it.
+pub fn empty_state(glyph: &'static str, heading: &str, text: &str, t: &Theme) -> Div {
+    div().size_full().flex().items_center().justify_center().p(px(24.)).child(
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(10.))
+            .max_w(px(420.))
+            .child(icon_tile(glyph, 56., 24., t.text2, t.control).rounded_full())
+            .child(title(heading.to_string(), t.text))
+            .child(div().text_center().child(body(text.to_string(), t.text2))),
+    )
 }
 
 /// A dot that glows in its colour: connected, speaking, live.
@@ -356,10 +573,44 @@ pub fn checkbox(on: bool, t: &Theme) -> Div {
     ))
 }
 
+/// One of a segmented control's choices. `glyph` goes before its name and `tip` shows on hover;
+/// `colours` (from, to) dress it in colours of its own, a gradient once picked and `to` until then.
+pub struct Segment<T> {
+    pub value: T,
+    pub label: SharedString,
+    pub glyph: Option<&'static str>,
+    pub tip: Option<SharedString>,
+    pub colours: Option<(Hsla, Hsla)>,
+}
+
+impl<T> Segment<T> {
+    pub fn new(value: T, label: impl Into<SharedString>) -> Segment<T> {
+        Segment { value, label: label.into(), glyph: None, tip: None, colours: None }
+    }
+
+    pub fn glyph(self, glyph: &'static str) -> Segment<T> {
+        Segment { glyph: Some(glyph), ..self }
+    }
+
+    pub fn tip(self, tip: impl Into<SharedString>) -> Segment<T> {
+        Segment { tip: Some(tip.into()), ..self }
+    }
+
+    pub fn colours(self, from: Hsla, to: Hsla) -> Segment<T> {
+        Segment { colours: Some((from, to)), ..self }
+    }
+}
+
+impl<T> From<(T, SharedString)> for Segment<T> {
+    fn from((value, label): (T, SharedString)) -> Segment<T> {
+        Segment::new(value, label)
+    }
+}
+
 /// A row of choices, one of them picked: the segmented control from Texel.
 pub fn segmented<T: Copy + PartialEq + 'static, V: 'static>(
     id: &'static str,
-    choices: Vec<(T, SharedString)>,
+    choices: Vec<impl Into<Segment<T>>>,
     picked: T,
     t: &Theme,
     cx: &mut Context<V>,
@@ -367,10 +618,17 @@ pub fn segmented<T: Copy + PartialEq + 'static, V: 'static>(
 ) -> Div {
     let on_pick = Rc::new(on_pick);
     let mut d = div().flex().gap(px(2.)).p(px(3.)).rounded(px(radius::CONTROL)).bg(t.well).border_1().border_color(t.stroke);
-    for (i, (value, label)) in choices.into_iter().enumerate() {
+    for (i, choice) in choices.into_iter().enumerate() {
+        let Segment { value, label, glyph, tip: hint, colours } = choice.into();
         let on = value == picked;
         let on_pick = on_pick.clone();
         let (hover, layer) = (t.text, t.layer);
+        let glyph_colour = match colours {
+            Some(_) if on => gpui::white(),
+            Some((_, to)) => to,
+            None if on => t.accent_text,
+            None => t.text2,
+        };
         d = d.child(
             keyboardable(
                 div()
@@ -379,21 +637,30 @@ pub fn segmented<T: Copy + PartialEq + 'static, V: 'static>(
                     .flex_1()
                     .items_center()
                     .justify_center()
+                    .gap(px(5.))
                     .h(px(28.))
                     .px(px(10.))
                     .rounded(px(radius::INNER))
                     .border_2()
                     .border_color(gpui::transparent_black())
                     .cursor_pointer()
-                    .text_size(px(13.))
+                    .text_size(px(text::CONTROL.0))
                     .font_weight(FontWeight::MEDIUM)
-                    .when(on, |d| d.bg(t.accent_soft).text_color(t.accent_text))
-                    .when(!on, |d| d.text_color(t.text2).hover(move |s| s.text_color(hover).bg(layer))),
+                    .map(|d| match (colours, on) {
+                        (Some((from, to)), true) => {
+                            d.bg(linear_gradient(90., linear_color_stop(from, 0.), linear_color_stop(to, 1.))).text_color(gpui::white())
+                        }
+                        (Some((_, to)), false) => d.text_color(to).hover(move |s| s.bg(to.opacity(0.12))),
+                        (None, true) => d.bg(t.accent_soft).text_color(t.accent_text),
+                        (None, false) => d.text_color(t.text2).hover(move |s| s.text_color(hover).bg(layer)),
+                    }),
                 {
                     let ring = t.accent_text;
                     move |s| s.border_color(ring)
                 },
             )
+            .when_some(hint, |d, h| d.tooltip(tip(h, t)))
+            .when_some(glyph, |d, g| d.child(icon(g, 13., glyph_colour)))
             .child(label)
             .on_click(cx.listener(move |this, _, window, cx| on_pick(this, value, window, cx))),
         );
@@ -416,7 +683,7 @@ pub fn keycap(s: impl Into<SharedString>, t: &Theme) -> Div {
         .border_b_2()
         .border_color(t.stroke_strong)
         .font_family(MONO)
-        .text_size(px(11.))
+        .text_size(px(text::LABEL.0))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(t.text)
         .child(s.into())
@@ -453,6 +720,15 @@ pub fn avatar(name: &str, image: Option<std::sync::Arc<gpui::RenderImage>>, size
             .child(initials),
     };
     div().flex_none().relative().size(px(size)).rounded_full().child(inner).when_some(ring, |d, c| d.child(ring_over(c, size / 2., 3.5)))
+}
+
+/// An avatar with a dot on its corner in `presence`'s colour (online, in voice), cut out of the
+/// pane it sits on; none when they are away.
+pub fn presence_avatar(name: &str, image: Option<std::sync::Arc<gpui::RenderImage>>, size: f32, presence: Option<Hsla>, t: &Theme) -> Div {
+    let dot = if size >= 32. { 12. } else { 10. };
+    div().relative().child(avatar(name, image, size, None)).when_some(presence, |d, c| {
+        d.child(div().absolute().right(px(-2.)).bottom(px(-2.)).size(px(dot)).rounded_full().border_2().border_color(t.pane).bg(c))
+    })
 }
 
 /// A 2 px ring in `color` floating over its parent, which must be `relative`: turning it on moves
@@ -497,20 +773,8 @@ impl Render for SliderDrag {
     }
 }
 
-pub fn slider<V: 'static>(
-    id: impl Into<ElementId>,
-    s: Slider,
-    t: &Theme,
-    cx: &mut Context<V>,
-    on_change: impl Fn(&mut V, f32, &mut Context<V>) + 'static,
-) -> Stateful<Div> {
-    let view = cx.entity().downgrade();
-    track(id, s, t, move |v, cx| {
-        let _ = view.update(cx, |this, cx| on_change(this, v, cx));
-    })
-}
-
-/// A slider for whoever holds no view of their own: `on_change` gets the new value, 0..=1.
+/// A slider: `on_change` gets the new value, 0..=1, while dragging. `level_slider` gives one a
+/// scale, a label and its value.
 pub fn track(id: impl Into<ElementId>, s: Slider, t: &Theme, on_change: impl Fn(f32, &mut App) + 'static) -> Stateful<Div> {
     let id = id.into();
     let bounds: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
@@ -656,4 +920,38 @@ pub fn colour_picker<V: 'static>(
         .child(rainbow)
         .child(thumb(hue(h)).left(gpui::relative(h)).top(px(3.)));
     div().flex().flex_col().gap(px(12.)).child(pad).child(bar)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_read_as_people_say_them() {
+        assert_eq!(human_size(0), "0 B");
+        assert_eq!(human_size(1023), "1023 B");
+        assert_eq!(human_size(1536), "1 KB");
+        assert_eq!(human_size(25 << 20), "25 MB");
+        assert_eq!(human_size(3_565_158), "3.4 MB");
+        assert_eq!(human_size(2 << 30), "2 GB");
+        assert_eq!(human_size((1 << 30) + (1 << 29)), "1.5 GB");
+    }
+
+    #[test]
+    fn a_level_snaps_to_its_steps() {
+        let volume = Range::volume(200.);
+        assert_eq!(volume.at(0.5), 100.);
+        assert_eq!(volume.at(0.512), 100.);
+        assert_eq!(volume.at(0.52), 105.);
+        assert_eq!(volume.at(2.), 200.);
+        assert_eq!(volume.fraction(100.), 0.5);
+        assert!(volume.warns(105.) && !volume.warns(100.));
+        let cache = Range::new(64., 4096., 64., " MB");
+        assert_eq!(cache.at(0.), 64.);
+        assert_eq!(cache.at(1.), 4096.);
+        assert_eq!(cache.text(512.), "512 MB");
+        let gate = Range { lowest: Some("Off"), ..Range::new(0., 100., 1., "") };
+        assert_eq!(gate.text(0.), "Off");
+        assert_eq!(gate.text(40.), "40");
+    }
 }

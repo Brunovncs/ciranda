@@ -7,7 +7,7 @@
 use crate::media::call::Call;
 use crate::prefs::prefs;
 use crate::session::Session;
-use crate::theme::px;
+use crate::theme::{px, text};
 use crate::ui::float;
 use crate::widgets::{avatar, icon};
 use gpui::prelude::FluentBuilder;
@@ -142,17 +142,16 @@ fn spot(window: &Window, cx: &App) -> Option<float::Rect> {
     let (_, work) = float::foreground_monitor()?;
     let s = window.scale_factor() * crate::theme::scale();
     let (w, h, m) = ((WIDTH * s) as i32, (HEIGHT * s) as i32, (MARGIN * s) as i32);
-    let corner = prefs(cx).overlay_corner.clone();
-    let x = if corner.ends_with("right") { work.x + work.w - w - m } else { work.x + m };
-    let y = if corner.starts_with("bottom") { work.y + work.h - h - m } else { work.y + m };
+    let corner = prefs(cx).overlay_corner;
+    let x = if corner.right() { work.x + work.w - w - m } else { work.x + m };
+    let y = if corner.bottom() { work.y + work.h - h - m } else { work.y + m };
     Some(float::Rect { x, y, w, h })
 }
 
 impl Render for CallOverlay {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = prefs(cx);
-        let (bottom, right, only_speaking) =
-            (p.overlay_corner.starts_with("bottom"), p.overlay_corner.ends_with("right"), p.overlay_only_speaking);
+        let (bottom, right, only_speaking) = (p.overlay_corner.bottom(), p.overlay_corner.right(), p.overlay_only_speaking);
         let call = self.call.read(cx);
         let place = call.place;
         let roster = self.session.read(cx).roster(place).cloned().unwrap_or_default();
@@ -165,7 +164,7 @@ impl Render for CallOverlay {
                 continue;
             }
             let name = self.session.read(cx).display_name(Some(m.user_id), Some(&m.nickname));
-            let image = self.session.update(cx, |s, cx| s.avatar(m.user_id, cx));
+            let image = self.session.read(cx).avatar(m.user_id);
             let quiet = m.muted || m.silenced();
             rows.push(
                 div()
@@ -180,7 +179,7 @@ impl Render for CallOverlay {
                     .child(avatar(&name, image, 26., speaking.then_some(green)))
                     .child(
                         div()
-                            .text_size(px(13.))
+                            .text_size(px(text::CONTROL.0))
                             .font_weight(if speaking { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                             .text_color(if speaking { white } else { white.opacity(0.8) })
                             .child(name),
@@ -199,7 +198,7 @@ impl Render for CallOverlay {
                 .rounded_full()
                 .bg(gpui::black().opacity(0.78))
                 .child(icon("check", 14., green))
-                .child(div().text_size(px(13.)).text_color(white).child(text.clone()))
+                .child(div().text_size(px(text::CONTROL.0)).text_color(white).child(text.clone()))
         });
         let mut column = div().flex().flex_col().gap(px(6.)).size_full().when(right, |d| d.items_end()).when(!right, |d| d.items_start());
         column = if bottom { column.justify_end().children(rows).children(notice) } else { column.children(notice).children(rows) };

@@ -6,10 +6,11 @@
 //! replaced. What you publish is announced only once its connection is up, and announced again
 //! whenever the roster shows the server lost it (a socket reconnect clears it there).
 
-use super::audio::{self, Cue, MAX_GAIN, MicGuard, Source, SourceKind};
+use super::audio::{self, Cue, MAX_GAIN, MicGuard, Source, SourceKind, Suppressor};
 use super::rtc::{self, Link, Track};
 use super::video::{Tile, TileKind};
 use crate::core::api::ApiError;
+use crate::core::settings::HardwareEncoding;
 use crate::core::types::*;
 use crate::core::{self};
 use crate::prefs::prefs;
@@ -53,12 +54,10 @@ pub fn next_generation() -> u64 {
 }
 
 pub fn not_connected() -> ApiError {
-    ApiError {
-        status: 0,
-        code: ErrorCode::MediaError,
-        message: tr!("The connection to the media server never came up.", "A conexão com o servidor de mídia não se estabeleceu.").into(),
-        body: serde_json::Value::Null,
-    }
+    ApiError::local(
+        ErrorCode::MediaError,
+        tr!("The connection to the media server never came up.", "A conexão com o servidor de mídia não se estabeleceu."),
+    )
 }
 
 /// Spacing between attempts after failures: 1, 2, 4, then 8 s.
@@ -236,7 +235,7 @@ mod awake {
 }
 
 /// Which of `v`, `c`, `s` the server has wrong about you, as what to tell it.
-pub fn publishing_fixes(live: [(&'static str, bool); 3], server: &[String]) -> Vec<(&'static str, bool)> {
+pub fn publishing_fixes(live: [(&'static str, bool); 3], server: &[Feed]) -> Vec<(&'static str, bool)> {
     live.into_iter().filter(|(kind, on)| server.iter().any(|s| s == kind) != *on).collect()
 }
 
@@ -425,15 +424,7 @@ impl Voice {
                         log::info!("microphone published to slot {mid:?}");
                         // Only now does the microphone feed this source, so an attempt that
                         // lost the race can't leave the live link without sound.
-                        audio::audio().set_mic_sink(Some(Box::new(move |pcm: &[i16]| {
-                            let frame = libwebrtc::audio_frame::AudioFrame {
-                                data: pcm.to_vec().into(),
-                                sample_rate: audio::RATE,
-                                num_channels: 1,
-                                samples_per_channel: pcm.len() as u32,
-                            };
-                            let _ = futures::executor::block_on(source.capture_frame(&frame));
-                        })));
+                        audio::audio().set_mic_sink(Some(Box::new(move |pcm: &[i16]| audio::send_pcm(&source, pcm, 1))));
                         let link = Arc::new(link);
                         v.mic = Some(link.clone());
                         v.mic_backoff.reset();
@@ -521,21 +512,21 @@ impl Voice {
         self.speaking.contains(&user)
     }
 
-    fn peer_url(&self, mid: i64, kind: &str) -> String {
+    fn peer_url(&self, mid: i64, feed: Feed) -> String {
         let t = &self.tokens;
         let token = url::form_urlencoded::byte_serialize(t.token.as_bytes()).collect::<String>();
-        format!("{}/{}/whep?token={token}", t.whep_base.trim_end_matches('/'), self.place.path(mid, kind))
+        format!("{}/{}/whep?token={token}", t.whep_base.trim_end_matches('/'), self.place.path(mid, feed))
     }
 
     /// Brings everything in line with a new roster.
     pub fn sync(&mut self, roster: &[Member], cx: &mut Context<Self>) {
-        let me = self.session.read(cx).me.id;
+        let me = self.session.read(cx).me().id;
         self.roster = roster.to_vec();
         if let Some(mine) = roster.iter().find(|m| m.user_id == me) {
             self.force_muted = mine.silenced();
         }
         let wanted: HashMap<i64, UserId> =
-            roster.iter().filter(|m| m.user_id != me && m.publishes("v")).map(|m| (m.mid, m.user_id)).collect();
+            roster.iter().filter(|m| m.user_id != me && m.publishes(Feed::Voice)).map(|m| (m.mid, m.user_id)).collect();
         let gone: Vec<i64> = self.peers.iter().filter(|(mid, p)| wanted.get(mid) != Some(&p.user)).map(|(mid, _)| *mid).collect();
         for mid in gone {
             if let Some(p) = self.peers.remove(&mid) {
@@ -563,7 +554,7 @@ impl Voice {
         let generation = peer.watch.begin();
         let source = peer.source.clone();
         let api = self.session.read(cx).api.clone();
-        let url = self.peer_url(mid, "v");
+        let url = self.peer_url(mid, Feed::Voice);
         let ice = self.ice(cx);
         let key = self.key.clone();
         let pumps: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Default::default();
@@ -613,7 +604,7 @@ impl Voice {
         let (generation, mid, kind, slot, sound) =
             tile.update(cx, |t, _| (t.watch.begin(), t.mid, t.kind, t.slot.clone(), t.sound.clone()));
         let api = self.session.read(cx).api.clone();
-        let url = self.peer_url(mid, kind.path());
+        let url = self.peer_url(mid, kind.feed());
         let ice = self.ice(cx);
         let key = self.key.clone();
         let weak = tile.downgrade();
@@ -672,7 +663,7 @@ impl Voice {
     fn tick(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
         let mut speaking = HashSet::new();
-        let me = self.session.read(cx).me.id;
+        let me = self.session.read(cx).me().id;
         let a = audio::audio();
         let mine = a.mic.level.take();
         let mut levels: Vec<(UserId, f32)> =
@@ -746,7 +737,7 @@ impl Voice {
     /// Tells the server whatever it has wrong about which of your paths are live, going by your
     /// entry in the roster.
     pub(super) fn announce(&mut self, cx: &mut Context<Self>) {
-        let me = self.session.read(cx).me.id;
+        let me = self.session.read(cx).me().id;
         // Not in the roster yet, or a roster from before a rejoin.
         let Some(mine) = self.roster.iter().find(|m| m.user_id == me && Some(m.mid) == self.mid) else { return };
         let live = [
@@ -860,7 +851,7 @@ impl Voice {
     pub fn reopen_tile(&mut self, user: UserId, kind: TileKind, cx: &mut Context<Self>) {
         self.closed.0.remove(&(user, kind));
         let roster = self.roster.clone();
-        let me = self.session.read(cx).me.id;
+        let me = self.session.read(cx).me().id;
         super::video::sync_tiles(self, &roster, me, cx);
         self.retry(cx);
         cx.notify();
@@ -907,24 +898,23 @@ pub fn apply_mic_prefs(cx: &App) {
     let p = prefs(cx);
     let a = audio::audio();
     a.mic.echo_cancellation.store(p.echo_cancellation, std::sync::atomic::Ordering::Relaxed);
-    a.mic.noise_suppression.store(p.noise_suppression, std::sync::atomic::Ordering::Relaxed);
-    a.mic.neural.store(p.noise_suppressor != "classic", std::sync::atomic::Ordering::Relaxed);
+    a.mic.set_suppressor(Suppressor::from_settings(p.noise_suppression, p.noise_suppressor));
     a.mic.auto_gain.store(p.auto_gain, std::sync::atomic::Ordering::Relaxed);
     a.set_input(&p.voice_input_id);
-    super::rtc::set_hardware_encoding(p.hardware_encoding != "off");
+    super::rtc::set_hardware_encoding(p.hardware_encoding != HardwareEncoding::Off);
 }
 
 /// Gain and gate only: plain stores, cheap enough for every step of a slider drag.
 pub fn apply_mic_levels(cx: &App) {
     let p = prefs(cx);
     let a = audio::audio();
-    a.mic.gain.set(p.mic_gain as f32 / 100.);
+    a.mic.gain.set(audio::gain_from_percent(p.mic_gain));
     a.mic.gate.set(gate_threshold(p.mic_sensitivity));
 }
 
-/// The sound effects volume, 0..2.
+/// The sound effects volume as a gain, 0..2.
 pub fn cue_volume(cx: &App) -> f32 {
-    prefs(cx).sound_volume as f32 / 100.
+    audio::gain_from_percent(prefs(cx).sound_volume)
 }
 
 /// A cue about the call, unless voice sounds are switched off.
@@ -946,7 +936,7 @@ pub fn roster_cues(before: &[Member], now: &[Member], me: UserId) -> Vec<Cue> {
     let streams: Vec<(bool, bool)> = now
         .iter()
         .filter(|m| m.user_id != me)
-        .filter_map(|m| Some((present(before, m.user_id)?.publishes("s"), m.publishes("s"))))
+        .filter_map(|m| Some((present(before, m.user_id)?.publishes(Feed::Screen), m.publishes(Feed::Screen))))
         .collect();
     [
         (joined, Cue::Join),
@@ -1056,7 +1046,7 @@ mod tests {
 
     #[test]
     fn the_server_is_told_only_what_it_has_wrong() {
-        let server = vec!["v".to_string(), "s".to_string()];
+        let server = [Feed::Voice, Feed::Screen];
         assert_eq!(publishing_fixes([("v", true), ("c", true), ("s", false)], &server), [("c", true), ("s", false)]);
         assert!(publishing_fixes([("v", true), ("c", false), ("s", true)], &server).is_empty());
         // After a reconnect the server has nothing: everything live is announced again.

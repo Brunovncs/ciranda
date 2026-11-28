@@ -26,6 +26,57 @@ pub enum CallState {
     Reconnecting,
 }
 
+/// Your microphone and your ears in a call. Deafening mutes as well, remembering whether the
+/// microphone was muted already, so that undeafening leaves it as it was.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Ears {
+    #[default]
+    Open,
+    Muted,
+    Deafened {
+        was_muted: bool,
+    },
+}
+
+impl Ears {
+    pub fn muted(self) -> bool {
+        self != Ears::Open
+    }
+
+    pub fn deafened(self) -> bool {
+        matches!(self, Ears::Deafened { .. })
+    }
+
+    /// The same, with the microphone muted whatever it was: still muted after undeafening.
+    pub fn and_muted(self) -> Ears {
+        match self {
+            Ears::Deafened { .. } => Ears::Deafened { was_muted: true },
+            _ => Ears::Muted,
+        }
+    }
+
+    /// Muting, or unmuting, which undeafens too: you can't talk to people you can't hear.
+    fn with_muted(self, muted: bool) -> Ears {
+        if muted { self.and_muted() } else { Ears::Open }
+    }
+
+    /// Deafening, or undeafening back to the microphone as it was; `silenced` (an admin muted you
+    /// meanwhile) keeps it muted.
+    fn with_deafened(self, deafened: bool, silenced: bool) -> Ears {
+        match (deafened, self) {
+            (true, Ears::Deafened { .. }) | (false, Ears::Open | Ears::Muted) => self,
+            (true, ears) => Ears::Deafened { was_muted: ears.muted() },
+            (false, Ears::Deafened { was_muted }) => {
+                if was_muted || silenced {
+                    Ears::Muted
+                } else {
+                    Ears::Open
+                }
+            }
+        }
+    }
+}
+
 pub enum CallEvent {
     /// The server wants the channel's password (or a different one).
     NeedsPassword {
@@ -41,10 +92,7 @@ pub struct Call {
     pub state: CallState,
     pub tokens: Option<VoiceTokens>,
     pub mid: Option<i64>,
-    pub muted: bool,
-    pub deafened: bool,
-    /// Deafening muted a microphone that was open, so undeafening opens it again.
-    muted_by_deafen: bool,
+    ears: Ears,
     pub voice: Option<Entity<Voice>>,
     /// Cirandinha, in a voice channel: made at the first join, gone with the call.
     pub music: Option<Entity<MusicPlayer>>,
@@ -64,28 +112,15 @@ impl EventEmitter<CallEvent> for Call {}
 
 impl Call {
     /// Joins a voice channel.
-    pub fn join(
-        session: Entity<Session>,
-        channel: ChannelId,
-        password: Option<String>,
-        muted: bool,
-        deafened: bool,
-        cx: &mut App,
-    ) -> Entity<Call> {
-        let call = Call::start(session, Place::Channel(channel), password, None, muted, deafened, cx);
+    pub fn join(session: Entity<Session>, channel: ChannelId, password: Option<String>, ears: Ears, cx: &mut App) -> Entity<Call> {
+        let call = Call::start(session, Place::Channel(channel), password, None, ears, cx);
         call.update(cx, |c, cx| c.send_join(cx));
         call
     }
 
     /// Rings the other person of a private conversation, and takes a slot in the call straight
     /// away, so the media is ready the moment they answer.
-    pub fn dial(
-        session: Entity<Session>,
-        conversation: ConversationId,
-        muted: bool,
-        deafened: bool,
-        cx: &mut App,
-    ) -> Result<Entity<Call>, ApiError> {
+    pub fn dial(session: Entity<Session>, conversation: ConversationId, ears: Ears, cx: &mut App) -> Result<Entity<Call>, ApiError> {
         let (key, sealed) = session.update(cx, |s, _| s.new_call_key(conversation))?;
         let rt = session.read(cx).realtime.clone();
         let ring = Session::request(
@@ -98,7 +133,7 @@ impl Call {
                 "recipientKey": sealed.recipient_key,
             }),
         );
-        let call = Call::start(session, Place::Call(conversation), None, Some(key), muted, deafened, cx);
+        let call = Call::start(session, Place::Call(conversation), None, Some(key), ears, cx);
         call.update(cx, |_, cx| {
             cx.spawn(async move |this, cx| {
                 let reply = ring.await;
@@ -107,11 +142,9 @@ impl Call {
                     // the other person's key. Use theirs.
                     Ok(v) => {
                         if let Some(info) = v.get("call").and_then(|c| serde_json::from_value::<CallInfo>(c.clone()).ok())
-                            && info.caller_id != this.session.read(cx).me.id
+                            && info.caller_id != this.session.read(cx).me().id
                         {
-                            this.session.update(cx, |s, _| {
-                                s.calls.insert(conversation, info);
-                            });
+                            this.session.update(cx, |s, _| s.set_call(info));
                             this.key = this.session.update(cx, |s, _| s.call_key(conversation));
                         }
                         this.send_join(cx);
@@ -129,17 +162,11 @@ impl Call {
     }
 
     /// Picks up a call you are being rung for.
-    pub fn answer(
-        session: Entity<Session>,
-        conversation: ConversationId,
-        muted: bool,
-        deafened: bool,
-        cx: &mut App,
-    ) -> Option<Entity<Call>> {
+    pub fn answer(session: Entity<Session>, conversation: ConversationId, ears: Ears, cx: &mut App) -> Option<Entity<Call>> {
         let key = session.update(cx, |s, _| s.call_key(conversation))?;
         let rt = session.read(cx).realtime.clone();
         let answer = Session::request(rt, "call:answer", json!({ "conversationId": conversation }));
-        let call = Call::start(session, Place::Call(conversation), None, Some(key), muted, deafened, cx);
+        let call = Call::start(session, Place::Call(conversation), None, Some(key), ears, cx);
         call.update(cx, |_, cx| {
             cx.spawn(async move |this, cx| {
                 let reply = answer.await;
@@ -158,8 +185,7 @@ impl Call {
         place: Place,
         password: Option<String>,
         key: Option<[u8; 32]>,
-        muted: bool,
-        deafened: bool,
+        ears: Ears,
         cx: &mut App,
     ) -> Entity<Call> {
         let call = cx.new(|cx| {
@@ -185,9 +211,7 @@ impl Call {
                 state: CallState::Joining,
                 tokens: None,
                 mid: None,
-                muted,
-                deafened,
-                muted_by_deafen: false,
+                ears,
                 voice: None,
                 music: None,
                 password,
@@ -213,7 +237,7 @@ impl Call {
     /// The private call is ringing the other person and they have not picked up yet.
     pub fn ringing(&self, cx: &App) -> bool {
         let Place::Call(id) = self.place else { return false };
-        self.session.read(cx).calls.get(&id).is_some_and(|c| c.state == CallPhase::Ringing)
+        self.session.read(cx).calls().get(&id).is_some_and(|c| c.state == CallPhase::Ringing)
     }
 
     /// Who the private call is with.
@@ -225,15 +249,15 @@ impl Call {
     /// there), or over.
     fn on_call_changed(&mut self, cx: &mut Context<Self>) {
         let Place::Call(id) = self.place else { return };
-        if self.session.read(cx).calls.contains_key(&id) || self.left {
+        if self.session.read(cx).calls().contains_key(&id) || self.left {
             cx.notify();
             return;
         }
         let s = self.session.read(cx);
         let name = s.display_name(self.peer(cx), None);
-        let why = match s.call_outcomes.get(&id).map(String::as_str) {
-            Some("declined") if self.tokens.is_some() => Some(trf!("{} declined the call.", "{} recusou a chamada.", name)),
-            Some("missed") if self.tokens.is_some() => Some(trf!("{} didn't answer.", "{} não atendeu.", name)),
+        let why = match s.call_outcomes.get(&id) {
+            Some(CallOutcome::Declined) if self.tokens.is_some() => Some(trf!("{} declined the call.", "{} recusou a chamada.", name)),
+            Some(CallOutcome::Missed) if self.tokens.is_some() => Some(trf!("{} didn't answer.", "{} não atendeu.", name)),
             _ => None,
         };
         // Already over on the server: nothing to hang up there.
@@ -244,8 +268,8 @@ impl Call {
     fn send_join(&mut self, cx: &mut Context<Self>) {
         let rt = self.session.read(cx).realtime.clone();
         let (kind, mut payload) = match self.place {
-            Place::Channel(id) => ("voice:join", json!({ "channelId": id, "muted": self.muted, "deafened": self.deafened })),
-            Place::Call(id) => ("call:join", json!({ "conversationId": id, "muted": self.muted, "deafened": self.deafened })),
+            Place::Channel(id) => ("voice:join", json!({ "channelId": id, "muted": self.muted(), "deafened": self.deafened() })),
+            Place::Call(id) => ("call:join", json!({ "conversationId": id, "muted": self.muted(), "deafened": self.deafened() })),
         };
         if let Some(p) = &self.password {
             payload["password"] = json!(p);
@@ -271,18 +295,7 @@ impl Call {
                     }
                     if let Some(roster) = v.get("roster").and_then(|r| serde_json::from_value::<Vec<Member>>(r.clone()).ok()) {
                         let place = this.place;
-                        this.session.update(cx, |s, cx| {
-                            match place {
-                                Place::Channel(id) => {
-                                    s.rosters.insert(id, roster);
-                                    s.unlocked.insert(id);
-                                }
-                                Place::Call(id) => {
-                                    s.call_rosters.insert(id, roster);
-                                }
-                            }
-                            cx.notify();
-                        });
+                        this.session.update(cx, |s, cx| s.joined(place, roster, cx));
                     }
                     let first = this.tokens.is_none();
                     if first {
@@ -292,7 +305,7 @@ impl Call {
                     this.state = CallState::Connected;
                     this.schedule_refresh(cx);
                     this.start_media(first, cx);
-                    if this.muted || this.deafened {
+                    if this.ears != Ears::Open {
                         this.send_mute(cx);
                     }
                     cx.notify();
@@ -376,7 +389,7 @@ impl Call {
             Some(v) if !first => v.update(cx, |v, cx| v.restart(tokens, self.mid, cx)),
             _ => {
                 let session = self.session.clone();
-                let (muted, deafened, mid, place) = (self.muted, self.deafened, self.mid, self.place);
+                let (muted, deafened, mid, place) = (self.muted(), self.deafened(), self.mid, self.place);
                 let key = self.key.as_ref().map(FrameKey::new);
                 let voice = cx.new(|cx| Voice::new(session, place, key, tokens, mid, muted, deafened, cx));
                 cx.observe(&voice, |_, _, cx| cx.notify()).detach();
@@ -388,11 +401,11 @@ impl Call {
 
     fn on_roster(&mut self, cx: &mut Context<Self>) {
         let roster = self.session.read(cx).roster(self.place).cloned().unwrap_or_default();
-        let me = self.session.read(cx).me.id;
+        let me = self.session.read(cx).me().id;
         if let Some(mine) = roster.iter().find(|m| m.user_id == me) {
             self.mid = Some(mine.mid);
-            if mine.silenced() && !self.muted {
-                self.muted = true;
+            if mine.silenced() && !self.muted() {
+                self.ears = Ears::Muted;
                 voice_cue(Cue::Mute, cx);
                 crate::ui::overlay::toast(
                     if mine.force_muted {
@@ -426,12 +439,12 @@ impl Call {
     }
 
     fn silenced(&self, cx: &App) -> bool {
-        let me = self.session.read(cx).me.id;
+        let me = self.session.read(cx).me().id;
         self.session.read(cx).roster(self.place).and_then(|r| r.iter().find(|m| m.user_id == me)).is_some_and(|m| m.silenced())
     }
 
     pub fn set_muted(&mut self, muted: bool, cx: &mut Context<Self>) {
-        let me = self.session.read(cx).me.id;
+        let me = self.session.read(cx).me().id;
         let mine = self.session.read(cx).roster(self.place).and_then(|r| r.iter().find(|m| m.user_id == me)).cloned();
         if !muted && let Some(mine) = mine.filter(|m| m.silenced()) {
             crate::ui::overlay::toast(
@@ -451,35 +464,38 @@ impl Call {
             return;
         }
         // From what actually changes: unmuting while deafened undeafens too, and says so.
-        if !muted && self.deafened {
-            self.deafened = false;
+        if !muted && self.deafened() {
             voice_cue(Cue::Undeafen, cx);
-        } else if muted != self.muted {
+        } else if muted != self.muted() {
             voice_cue(if muted { Cue::Mute } else { Cue::Unmute }, cx);
         }
-        self.muted = muted;
-        self.muted_by_deafen = false;
+        self.ears = self.ears.with_muted(muted);
         self.apply_mute(cx);
     }
 
     pub fn set_deafened(&mut self, deafened: bool, cx: &mut Context<Self>) {
-        if deafened != self.deafened {
+        if deafened != self.deafened() {
             voice_cue(if deafened { Cue::Deafen } else { Cue::Undeafen }, cx);
         }
-        self.deafened = deafened;
-        // Deafening mutes too; undeafening leaves the microphone as it was before.
-        if deafened {
-            self.muted_by_deafen |= !self.muted;
-            self.muted = true;
-        } else if std::mem::take(&mut self.muted_by_deafen) && !self.silenced(cx) {
-            self.muted = false;
-        }
+        self.ears = self.ears.with_deafened(deafened, self.silenced(cx));
         self.apply_mute(cx);
+    }
+
+    pub fn ears(&self) -> Ears {
+        self.ears
+    }
+
+    pub fn muted(&self) -> bool {
+        self.ears.muted()
+    }
+
+    pub fn deafened(&self) -> bool {
+        self.ears.deafened()
     }
 
     fn apply_mute(&mut self, cx: &mut Context<Self>) {
         if let Some(v) = &self.voice {
-            let (m, d) = (self.muted, self.deafened);
+            let (m, d) = (self.muted(), self.deafened());
             v.update(cx, |v, cx| {
                 v.set_muted(m, cx);
                 v.set_deafened(d, cx);
@@ -491,7 +507,7 @@ impl Call {
 
     fn send_mute(&self, cx: &mut Context<Self>) {
         let rt = self.session.read(cx).realtime.clone();
-        let reply = Session::request(rt, "voice:mute", self.place.with(json!({ "muted": self.muted, "deafened": self.deafened })));
+        let reply = Session::request(rt, "voice:mute", self.place.with(json!({ "muted": self.muted(), "deafened": self.deafened() })));
         cx.background_executor()
             .spawn(async move {
                 let _ = reply.await;
@@ -570,4 +586,30 @@ fn leave_before_quitting(cx: &mut App) {
     });
     let _ = wait.recv_timeout(Duration::from_millis(1200));
     log::info!("quitting: done");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn undeafening_leaves_the_microphone_as_it_was() {
+        let deafened = Ears::Open.with_deafened(true, false);
+        assert!(deafened.muted() && deafened.deafened(), "deafening mutes too");
+        assert_eq!(deafened.with_deafened(false, false), Ears::Open);
+        assert_eq!(Ears::Muted.with_deafened(true, false).with_deafened(false, false), Ears::Muted);
+        // Deafening twice changes nothing; an admin's mute meanwhile is kept.
+        assert_eq!(deafened.with_deafened(true, false), deafened);
+        assert_eq!(deafened.with_deafened(false, true), Ears::Muted);
+    }
+
+    #[test]
+    fn muting_while_deafened_sticks_and_unmuting_undeafens() {
+        let deafened = Ears::Open.with_deafened(true, false);
+        assert_eq!(deafened.with_muted(true).with_deafened(false, false), Ears::Muted);
+        assert_eq!(deafened.with_muted(false), Ears::Open);
+        assert_eq!(Ears::Open.with_muted(true), Ears::Muted);
+        assert_eq!(Ears::Muted.with_muted(false), Ears::Open);
+        assert_eq!(Ears::Open.and_muted(), Ears::Muted);
+    }
 }

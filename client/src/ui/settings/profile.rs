@@ -2,12 +2,12 @@
 //! connected, and the account's own actions. Only what the client knows or the server says;
 //! nothing is guessed.
 
-use super::{Section, Settings};
+use super::{Section, Settings, system_default_label};
 use crate::core::types::Role;
 use crate::media::rtc::Route;
 use crate::session::{Link, Session};
 use crate::text_field::{TextField, TextFieldEvent};
-use crate::theme::{MONO, Theme, px, radius};
+use crate::theme::{MONO, Theme, px, radius, text};
 use crate::widgets::*;
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -29,7 +29,7 @@ pub struct Profile {
 
 impl Profile {
     pub fn new(session: &Entity<Session>, cx: &mut Context<Settings>) -> Profile {
-        let nickname = session.read(cx).me.nickname.clone();
+        let nickname = session.read(cx).me().nickname.clone();
         let name = cx.new(|cx| TextField::new(cx, false, 32).placeholder(nickname));
         cx.subscribe(&name, |s: &mut Settings, _, ev: &TextFieldEvent, cx| {
             if let TextFieldEvent::Submit = ev {
@@ -61,7 +61,7 @@ impl Profile {
 
 impl Settings {
     fn edit_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let me = self.session.read(cx).me.clone();
+        let me = self.session.read(cx).me().clone();
         let current = if me.custom_name { me.name().to_string() } else { String::new() };
         self.profile.name.update(cx, |f, cx| f.set_text(&current, cx));
         self.profile.editing_name = true;
@@ -74,7 +74,7 @@ impl Settings {
             return;
         }
         let name = self.profile.name.read(cx).text().trim().to_string();
-        let me = &self.session.read(cx).me;
+        let me = &self.session.read(cx).me();
         let unchanged = if me.custom_name { name == me.name() } else { name.is_empty() };
         if !unchanged && let Some(server) = self.server.upgrade() {
             server.update(cx, |s, cx| s.set_display_name(name, cx));
@@ -148,10 +148,10 @@ impl Settings {
     }
 
     pub(super) fn profile_section(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let me = self.session.read(cx).me.clone();
-        let img = self.session.update(cx, |s, cx| s.avatar(me.id, cx));
+        let me = self.session.read(cx).me().clone();
+        let img = self.session.read(cx).avatar(me.id);
         let s = self.session.read(cx);
-        let (server_name, base, link_up) = (s.server_name.clone(), s.api.base(), s.link == Link::Up);
+        let (server_name, base, link_up) = (s.server_name().to_string(), s.api.base(), s.link == Link::Up);
         let call = self.voice.as_ref().map(|v| v.read(cx)).map(|v| (Some(s.place_name(v.place)), v.ping_ms, v.route));
         let p = crate::prefs::prefs(cx).clone();
 
@@ -168,8 +168,7 @@ impl Settings {
 
         // The header: a band in the accent, your picture over it, your name and where you stand.
         let ring = t.layer;
-        let picture = div()
-            .id("profile-avatar")
+        let picture = pressable("profile-avatar", None, t)
             .group("profile-avatar")
             .relative()
             .flex_none()
@@ -177,7 +176,10 @@ impl Settings {
             .p(px(4.))
             .rounded_full()
             .bg(ring)
-            .cursor_pointer()
+            .focus_visible({
+                let focus = t.accent_text;
+                move |s| s.bg(focus)
+            })
             .child(avatar(me.name(), img, 88., None))
             .child(
                 div()
@@ -196,7 +198,11 @@ impl Settings {
                     .group_hover("profile-avatar", |s| s.opacity(1.))
                     .child(icon("camera", 20., gpui::white()))
                     .child(
-                        div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(gpui::white()).child(tr!("Change", "Trocar")),
+                        div()
+                            .text_size(px(text::LABEL.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(gpui::white())
+                            .child(tr!("Change", "Trocar")),
                     ),
             )
             .on_click(cx.listener(|s, _, _, cx| s.pick_avatar(cx)));
@@ -239,8 +245,8 @@ impl Settings {
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(22.))
-                        .line_height(px(28.))
+                        .text_size(px(text::HERO.0))
+                        .line_height(px(text::HERO.1))
                         .font_weight(FontWeight::BOLD)
                         .text_color(t.text)
                         .child(me.name().to_string()),
@@ -279,7 +285,7 @@ impl Settings {
                                     .border_1()
                                     .border_color(state_color.opacity(0.4))
                                     .child(status_dot(state_color, true))
-                                    .child(div().font_family(MONO).text_size(px(10.5)).text_color(t.text2).child(state)),
+                                    .child(div().font_family(MONO).text_size(px(text::BADGE.0)).text_color(t.text2).child(state)),
                             ),
                     ),
                 ),
@@ -355,7 +361,7 @@ impl Settings {
             .when(crate::core::api::sends_in_the_clear(&base), |d| d.child(crate::ui::connect::clear_text_warning(t)));
 
         // This computer's devices, each a way into its section.
-        let default = || tr!("Windows default", "Padrão do Windows").to_string();
+        let default = || system_default_label().to_string();
         let mic = self.inputs.iter().find(|d| d.id == p.voice_input_id).map(|d| d.name.clone()).unwrap_or_else(default);
         let out = self.outputs.iter().find(|d| d.id == p.voice_output_id).map(|d| d.name.clone()).unwrap_or_else(default);
         let cam = self
@@ -427,32 +433,29 @@ impl Settings {
         // The account itself.
         let note = self.profile.password_note.clone();
         let busy = self.profile.password_busy;
+        let toggle = button(
+            "password-toggle",
+            if self.profile.password_open { tr!("Cancel", "Cancelar") } else { tr!("Change password", "Trocar senha") },
+            if self.profile.password_open { Kind::Subtle } else { Kind::Standard },
+            t,
+        )
+        .on_click(cx.listener(|s, _, window, cx| s.toggle_password(window, cx)));
         let password = card(t)
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .px(px(14.))
-                    .py(px(12.))
-                    .child(div().flex().flex_col().flex_1().min_w(px(0.)).gap(px(2.)).child(body(tr!("Password", "Senha"), t.text)).child(
-                        caption(
-                            tr!(
-                                "Changing it signs you out on your other computers.",
-                                "Trocar a senha desconecta você dos outros computadores."
-                            ),
-                            t.text2,
+                setting_row(
+                    tr!("Password", "Senha"),
+                    Some(caption(
+                        tr!(
+                            "Changing it signs you out on your other computers.",
+                            "Trocar a senha desconecta você dos outros computadores."
                         ),
-                    ))
-                    .child(
-                        button(
-                            "password-toggle",
-                            if self.profile.password_open { tr!("Cancel", "Cancelar") } else { tr!("Change password", "Trocar senha") },
-                            if self.profile.password_open { Kind::Subtle } else { Kind::Standard },
-                            t,
-                        )
-                        .on_click(cx.listener(|s, _, window, cx| s.toggle_password(window, cx))),
-                    ),
+                        t.text2,
+                    )),
+                    toggle,
+                    t,
+                )
+                .px(px(14.))
+                .py(px(12.)),
             )
             .when(self.profile.password_open, |d| {
                 let labels = [
@@ -462,7 +465,7 @@ impl Settings {
                 ];
                 let mut form = div().flex().flex_col().gap(px(12.)).px(px(14.)).pt(px(12.)).pb(px(14.)).border_t_1().border_color(t.stroke);
                 for (l, f) in labels.into_iter().zip(self.profile.password.iter()) {
-                    form = form.child(div().flex().flex_col().gap(px(6.)).child(label(l, t)).child(f.clone()));
+                    form = form.child(field(l, f.clone(), t));
                 }
                 d.child(
                     form.child(
@@ -504,28 +507,22 @@ impl Settings {
                 )
             });
         let sign_out = card(t).child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .px(px(14.))
-                .py(px(12.))
-                .child(
-                    div().flex().flex_col().flex_1().min_w(px(0.)).gap(px(2.)).child(body(tr!("Sign out", "Sair da conta"), t.text)).child(
-                        caption(
-                            trf!(
-                                "Leaves {} on this computer. You can sign back in with your password.",
-                                "Desconecta você de {} neste computador. Dá para entrar de novo com a sua senha.",
-                                server_name
-                            ),
-                            t.text2,
-                        ),
+            setting_row(
+                tr!("Sign out", "Sair da conta"),
+                Some(caption(
+                    trf!(
+                        "Leaves {} on this computer. You can sign back in with your password.",
+                        "Desconecta você de {} neste computador. Dá para entrar de novo com a sua senha.",
+                        server_name
                     ),
-                )
-                .child(
-                    icon_label_button("sign-out", "log-out", tr!("Sign out", "Sair da conta"), Kind::Danger, t)
-                        .on_click(cx.listener(|s, _, window, cx| s.sign_out(window, cx))),
-                ),
+                    t.text2,
+                )),
+                icon_label_button("sign-out", "log-out", tr!("Sign out", "Sair da conta"), Kind::Danger, t)
+                    .on_click(cx.listener(|s, _, window, cx| s.sign_out(window, cx))),
+                t,
+            )
+            .px(px(14.))
+            .py(px(12.)),
         );
 
         div()
@@ -556,7 +553,8 @@ impl Settings {
             let on = picked.as_deref() == fx;
             let (ring, hover) = (t.accent_text, t.layer_hover);
             grid = grid.child(
-                keyboardable(div().id(("name-fx", i)), move |s| s.border_color(ring))
+                pressable(("name-fx", i), (!on).then_some(hover), t)
+                    .focus_visible(move |s| s.border_color(ring))
                     .flex()
                     .flex_col()
                     .gap(px(4.))
@@ -567,9 +565,7 @@ impl Settings {
                     .border_1()
                     .border_color(if on { t.accent } else { t.stroke })
                     .bg(if on { t.accent_soft } else { t.layer })
-                    .cursor_pointer()
-                    .when(!on, |d| d.hover(move |s| s.bg(hover)))
-                    .child(div().truncate().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(crate::name_fx::name(
+                    .child(div().truncate().text_size(px(text::LEAD.0)).font_weight(FontWeight::SEMIBOLD).child(crate::name_fx::name(
                         ("name-fx-preview", i),
                         me.name(),
                         fx,
@@ -577,7 +573,7 @@ impl Settings {
                         t.text,
                         t,
                     )))
-                    .child(div().text_size(px(11.5)).text_color(if on { t.accent_text } else { t.text3 }).child(title))
+                    .child(div().text_size(px(text::SMALL.0)).text_color(if on { t.accent_text } else { t.text3 }).child(title))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         if let Some(server) = s.server.upgrade() {
                             server.update(cx, |v, cx| v.set_name_fx(fx, cx));
@@ -642,10 +638,6 @@ fn card(t: &Theme) -> gpui::Div {
     crate::widgets::card(t).overflow_hidden()
 }
 
-fn group(name: &'static str, content: impl IntoElement, t: &Theme) -> gpui::Div {
-    div().flex().flex_col().gap(px(8.)).child(label(name, t)).child(content)
-}
-
 fn tile(name: &'static str, value: impl Into<SharedString>, note: impl Into<SharedString>, t: &Theme) -> gpui::Div {
     card(t)
         .flex_1()
@@ -657,13 +649,13 @@ fn tile(name: &'static str, value: impl Into<SharedString>, note: impl Into<Shar
         .child(
             div()
                 .truncate()
-                .text_size(px(15.))
-                .line_height(px(20.))
+                .text_size(px(text::LEAD.0))
+                .line_height(px(text::LEAD.1))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(t.text)
                 .child(value.into()),
         )
-        .child(div().truncate().text_size(px(12.)).line_height(px(16.)).text_color(t.text2).child(note.into()))
+        .child(div().truncate().text_size(px(text::CAPTION.0)).line_height(px(text::CAPTION.1)).text_color(t.text2).child(note.into()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -677,28 +669,14 @@ fn device_row(
     t: &Theme,
     cx: &mut Context<Settings>,
 ) -> impl IntoElement {
-    let hover = t.layer_hover;
-    div()
-        .id(id)
+    pressable(id, Some(t.layer_hover), t)
         .flex()
         .items_center()
         .gap(px(12.))
         .px(px(14.))
         .py(px(10.))
-        .cursor_pointer()
         .when(rule, |d| d.border_t_1().border_color(t.stroke))
-        .hover(move |s| s.bg(hover))
-        .child(
-            div()
-                .flex_none()
-                .size(px(30.))
-                .rounded(px(radius::INNER))
-                .bg(t.well)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon(glyph, 16., t.text2)),
-        )
+        .child(icon_tile(glyph, 30., 16., t.text2, t.well))
         .child(div().flex().flex_col().flex_1().min_w(px(0.)).child(label(name, t)).child(div().truncate().child(body(device, t.text))))
         .child(icon("chevron-right", 14., t.text3))
         .on_click(cx.listener(move |s, _, _, cx| s.enter(section, cx)))

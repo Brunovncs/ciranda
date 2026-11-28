@@ -8,7 +8,7 @@
 
 use crate::core::update::{self, Release};
 use crate::prefs::{prefs, set_prefs};
-use crate::theme::{MONO, Theme, current, px, radius};
+use crate::theme::{MONO, Theme, current, px, radius, text};
 use crate::ui::overlay::{self, Ask};
 use crate::widgets::*;
 use gpui::prelude::FluentBuilder;
@@ -74,7 +74,7 @@ pub fn init(cx: &mut App) {
     cx.set_global(Handle(updater));
 }
 
-fn handle(cx: &App) -> Option<Entity<Updater>> {
+pub(crate) fn handle(cx: &App) -> Option<Entity<Updater>> {
     cx.try_global::<Handle>().map(|h| h.0.clone())
 }
 
@@ -388,7 +388,7 @@ fn pill(
         .bg(bg)
         .border_1()
         .border_color(border)
-        .text_size(px(13.))
+        .text_size(px(text::CONTROL.0))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(fg)
         .child(icon(glyph, 14., fg))
@@ -400,9 +400,11 @@ pub fn button(cx: &App) -> Option<AnyElement> {
     let updater = handle(cx)?;
     let t = current();
     let u = updater.read(cx);
+    let ring = t.accent_text;
     let clickable = |p: gpui::Stateful<gpui::Div>| {
         let updater = updater.clone();
-        p.cursor_pointer()
+        keyboardable(p, move |s| s.border_color(ring))
+            .cursor_pointer()
             .hover(|s| s.opacity(0.88))
             .active(|s| s.opacity(0.75))
             .on_click(move |_, window, cx| updater.update(cx, |u, cx| u.click(window, cx)))
@@ -441,7 +443,7 @@ pub fn button(cx: &App) -> Option<AnyElement> {
             .border_color(t.accent.opacity(0.35))
             .child(div().absolute().left_0().top_0().bottom_0().w(relative(*done)).bg(t.accent.opacity(0.28)))
             .child(icon("download", 14., t.accent))
-            .child(div().font_family(MONO).text_size(px(11.)).text_color(t.accent_text).child(trf!(
+            .child(div().font_family(MONO).text_size(px(text::LABEL.0)).text_color(t.accent_text).child(trf!(
                 "Updating {}%",
                 "Atualizando {}%",
                 (done * 100.).round() as u32
@@ -532,45 +534,32 @@ pub fn settings_row(t: &Theme, cx: &mut App) -> AnyElement {
             t.accent,
         ),
     };
-    let hover = t.layer_hover;
     let check = updater.clone();
-    div()
-        .flex()
-        .flex_col()
+    card(t)
         .gap(px(10.))
         .p(px(14.))
-        .rounded(px(radius::CARD))
-        .bg(t.layer)
-        .border_1()
-        .border_color(t.stroke)
         .child(
-            div()
-                .id("updates-auto")
+            pressable("updates-auto", Some(t.layer_hover), t)
                 .flex()
-                .items_center()
-                .gap(px(16.))
+                .flex_col()
                 .m(px(-6.))
                 .p(px(6.))
                 .rounded(px(radius::CONTROL))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover))
                 .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .gap(px(2.))
-                        .child(body(tr!("Check for updates", "Procurar atualizações"), t.text))
-                        .child(caption(
+                    setting_row(
+                        tr!("Check for updates", "Procurar atualizações"),
+                        Some(caption(
                             tr!(
                                 "Asks GitHub for a newer version when Ciranda opens and every 30 minutes. Nothing about you is sent.",
                                 "Pergunta ao GitHub por uma versão nova quando Ciranda abre e a cada 30 minutos. Nada sobre você é enviado."
                             ),
                             t.text2,
                         )),
+                        switch(on, t),
+                        t,
+                    )
+                    .gap(px(16.)),
                 )
-                .child(switch(on, t))
                 .on_click(move |_, _, cx| {
                     set_prefs(cx, |p| p.check_updates = !p.check_updates);
                     if prefs(cx).check_updates {

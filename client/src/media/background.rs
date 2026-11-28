@@ -53,33 +53,49 @@ impl Segmenter {
         (self.width, self.height)
     }
 
-    /// The chance each pixel is you, 0..1, at the model's size, for an RGBA frame at any size.
-    pub fn mask(&self, rgba: &[u8], w: usize, h: usize) -> anyhow::Result<Vec<f32>> {
+    /// The chance each pixel is you, 0..1, at the model's size, for an RGBA frame at any size,
+    /// into `out`.
+    pub fn mask(&self, rgba: &[u8], w: usize, h: usize, scratch: &mut MaskScratch, out: &mut Vec<f32>) -> anyhow::Result<()> {
         let (mw, mh) = (self.width, self.height);
-        let mut data = vec![0f32; 3 * mh * mw];
-        {
-            for y in 0..mh {
-                let sy = (y * h / mh).min(h - 1);
-                for x in 0..mw {
-                    let sx = (x * w / mw).min(w - 1);
-                    let p = &rgba[(sy * w + sx) * 4..(sy * w + sx) * 4 + 3];
-                    for (c, &byte) in p.iter().enumerate() {
-                        let v = byte as f32 / 255.;
-                        let i = if self.channels_first { c * mh * mw + y * mw + x } else { (y * mw + x) * 3 + c };
-                        data[i] = v;
-                    }
+        let dims: &[usize] = if self.channels_first { &[1, 3, mh, mw] } else { &[1, mh, mw, 3] };
+        // The input of the last run, written over when the model has let go of it.
+        if !scratch.input.as_mut().is_some_and(|t| t.shape() == dims && Arc::get_mut(t).is_some()) {
+            scratch.input = Some(Arc::new(Tensor::zero::<f32>(dims)?));
+        }
+        let input = scratch.input.as_mut().and_then(Arc::get_mut).ok_or_else(|| anyhow::anyhow!("the model kept its input"))?;
+        let mut view = input.to_plain_array_view_mut::<f32>()?;
+        let data = view.as_slice_mut().ok_or_else(|| anyhow::anyhow!("the model's input is not contiguous"))?;
+        for y in 0..mh {
+            let sy = (y * h / mh).min(h - 1);
+            for x in 0..mw {
+                let sx = (x * w / mw).min(w - 1);
+                let p = &rgba[(sy * w + sx) * 4..(sy * w + sx) * 4 + 3];
+                for (c, &byte) in p.iter().enumerate() {
+                    let v = byte as f32 / 255.;
+                    let i = if self.channels_first { c * mh * mw + y * mw + x } else { (y * mw + x) * 3 + c };
+                    data[i] = v;
                 }
             }
         }
-        let dims: &[usize] = if self.channels_first { &[1, 3, mh, mw] } else { &[1, mh, mw, 3] };
-        let input = tract_ndarray::ArrayD::from_shape_vec(dims, data)?.into_tensor();
-        let out = self.plan.run(tvec!(input.into()))?;
-        let t = out[0].clone().into_tensor();
-        let m = t.to_plain_array_view::<f32>()?;
-        let flat: Vec<f32> = m.iter().copied().collect();
+        let input = scratch.input.clone().expect("made above");
+        let result = self.plan.run(tvec!(TValue::from_const(input)))?;
+        let m = result[0].to_plain_array_view::<f32>()?;
+        out.clear();
         // One value per pixel; some exports give two (background, person).
-        Ok(if flat.len() == mw * mh * 2 { flat.chunks_exact(2).map(|p| p[1]).collect() } else { flat })
+        if m.len() == mw * mh * 2 {
+            out.extend(m.iter().skip(1).step_by(2));
+        } else {
+            out.extend(m.iter());
+        }
+        Ok(())
     }
+}
+
+/// What `Segmenter::mask` keeps between runs on one thread: the model's input, written over in
+/// place once the model has let go of it, rather than made anew for every frame.
+#[derive(Default)]
+pub struct MaskScratch {
+    input: Option<Arc<Tensor>>,
 }
 
 /// What to put behind the person.
@@ -173,16 +189,20 @@ struct Blur {
     small: Vec<u8>,
     tmp: Vec<u8>,
     out: Vec<u8>,
+    /// The shrink's running sums for a row of blocks.
+    sums: Vec<[u32; 4]>,
+    /// The stretch's per column: the two small columns either side and the weight between them.
+    columns: Vec<(usize, usize, f32)>,
 }
 
 impl Blur {
     fn run(&mut self, rgba: &[u8], w: usize, h: usize, radius: usize) -> &[u8] {
         let f = (radius / 3).clamp(1, 4);
         let (sw, sh) = (w.div_ceil(f), h.div_ceil(f));
-        shrink(rgba, w, h, f, &mut self.small);
+        shrink(rgba, w, h, f, &mut self.small, &mut self.sums);
         box_blur_with(&mut self.small, &mut self.tmp, sw, sh, small_radius(radius, f));
         self.out.resize(rgba.len(), 255);
-        stretch(&self.small, sw, sh, f, &mut self.out, w, h);
+        stretch(&self.small, (sw, sh), f, &mut self.out, (w, h), &mut self.columns);
         &self.out
     }
 }
@@ -197,11 +217,11 @@ fn small_radius(radius: usize, f: usize) -> usize {
 }
 
 /// Averages f × f blocks of an RGBA picture.
-fn shrink(src: &[u8], w: usize, h: usize, f: usize, dst: &mut Vec<u8>) {
+fn shrink(src: &[u8], w: usize, h: usize, f: usize, dst: &mut Vec<u8>, sums: &mut Vec<[u32; 4]>) {
     let (sw, sh) = (w.div_ceil(f), h.div_ceil(f));
     dst.clear();
     dst.resize(sw * sh * 4, 255);
-    let mut sums = vec![[0u32; 4]; sw];
+    sums.resize(sw, [0; 4]);
     for by in 0..sh {
         sums.iter_mut().for_each(|s| *s = [0; 4]);
         for y in by * f..((by + 1) * f).min(h) {
@@ -224,17 +244,18 @@ fn shrink(src: &[u8], w: usize, h: usize, f: usize, dst: &mut Vec<u8>) {
 }
 
 /// Bilinear stretch of a picture shrunk by f back to w × h, sampling at block centres.
-fn stretch(src: &[u8], sw: usize, sh: usize, f: usize, dst: &mut [u8], w: usize, h: usize) {
+fn stretch(src: &[u8], (sw, sh): (usize, usize), f: usize, dst: &mut [u8], (w, h): (usize, usize), columns: &mut Vec<(usize, usize, f32)>) {
     let at = |v: usize, n: usize| {
         let p = ((v as f32 + 0.5) / f as f32 - 0.5).max(0.);
         let i = (p as usize).min(n - 1);
         (i, (i + 1).min(n - 1), p - i as f32)
     };
-    let columns: Vec<(usize, usize, f32)> = (0..w).map(|x| at(x, sw)).collect();
+    columns.clear();
+    columns.extend((0..w).map(|x| at(x, sw)));
     for y in 0..h {
         let (y0, y1, ty) = at(y, sh);
         let (r0, r1) = (&src[y0 * sw * 4..(y0 + 1) * sw * 4], &src[y1 * sw * 4..(y1 + 1) * sw * 4]);
-        for (d, &(x0, x1, tx)) in dst[y * w * 4..(y + 1) * w * 4].chunks_exact_mut(4).zip(&columns) {
+        for (d, &(x0, x1, tx)) in dst[y * w * 4..(y + 1) * w * 4].chunks_exact_mut(4).zip(columns.iter()) {
             for c in 0..3 {
                 let top = r0[x0 * 4 + c] as f32 + (r0[x1 * 4 + c] as f32 - r0[x0 * 4 + c] as f32) * tx;
                 let bottom = r1[x0 * 4 + c] as f32 + (r1[x1 * 4 + c] as f32 - r1[x0 * 4 + c] as f32) * tx;
@@ -293,10 +314,15 @@ mod tests {
         println!("segmenter input {w}x{h}, channels first: {}", s.channels_first);
         let frame = vec![0u8; 320 * 180 * 4];
         let t = std::time::Instant::now();
-        let mask = s.mask(&frame, 320, 180).expect("inference");
+        let (mut scratch, mut mask) = (MaskScratch::default(), Vec::new());
+        s.mask(&frame, 320, 180, &mut scratch, &mut mask).expect("inference");
         println!("inference took {:?}", t.elapsed());
         assert_eq!(mask.len(), w * h);
         assert!(mask.iter().all(|v| v.is_finite()));
+        // Again on the same input, written over in place: the same mask.
+        let first = mask.clone();
+        s.mask(&frame, 320, 180, &mut scratch, &mut mask).expect("inference");
+        assert_eq!(mask, first);
     }
 
     #[test]

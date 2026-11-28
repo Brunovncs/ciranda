@@ -5,7 +5,7 @@
 mod privacy;
 pub(crate) mod profile;
 
-use crate::core::settings::{Background, CustomTheme, HotkeyAction};
+use crate::core::settings::{Background, CustomTheme, HardwareEncoding, HotkeyAction, Language, NoiseSuppressor, OverlayCorner};
 use crate::hotkeys::Combo;
 use crate::media::audio::{self, DeviceInfo, MicGuard};
 use crate::media::camera;
@@ -15,21 +15,22 @@ use crate::media::voice::{Voice, apply_mic_levels, apply_mic_prefs, cue_volume, 
 use crate::prefs::{prefs, set_prefs};
 use crate::session::Session;
 use crate::text_field::{TextField, TextFieldEvent};
-use crate::theme::{self, CustomColors, Theme, current, hex, px, radius, to_hex};
+use crate::theme::{self, Choice, CustomColors, Scene, Theme, current, hex, px, radius, text, to_hex};
 use crate::ui::camera::Preview;
 use crate::ui::hotkeys;
-use crate::ui::overlay::{self, Dismiss, dialog_card};
+use crate::ui::overlay::{self, Dismiss, dialog_card, select};
 use crate::ui::server::ServerView;
-use crate::ui::server::sidebar::{Menu, MenuEntry};
 use crate::widgets::*;
 use gpui::AnimationExt;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task, WeakEntity, Window, WindowAppearance,
-    div,
+    AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement,
+    Pixels, Render, SharedString, Size, StatefulInteractiveElement, Styled, Task, WeakEntity, Window, WindowAppearance, div,
 };
 use std::time::Duration;
+
+/// What the settings file holds, as against this view.
+type Stored = crate::core::settings::Settings;
 
 /// The dialog's width, and what is left of it for a section beside the rail and its margins.
 const DIALOG_W: f32 = 880.;
@@ -46,6 +47,115 @@ enum Section {
     InGame,
     Privacy,
     Advanced,
+}
+
+impl Section {
+    /// In the rail's order.
+    const ALL: [Section; 9] = [
+        Section::Profile,
+        Section::Voice,
+        Section::Camera,
+        Section::Appearance,
+        Section::Sounds,
+        Section::Hotkeys,
+        Section::InGame,
+        Section::Privacy,
+        Section::Advanced,
+    ];
+
+    fn id(self) -> &'static str {
+        match self {
+            Section::Profile => "nav-profile",
+            Section::Voice => "nav-voice",
+            Section::Camera => "nav-camera",
+            Section::Appearance => "nav-appearance",
+            Section::Sounds => "nav-sounds",
+            Section::Hotkeys => "nav-hotkeys",
+            Section::InGame => "nav-in-game",
+            Section::Privacy => "nav-privacy",
+            Section::Advanced => "nav-advanced",
+        }
+    }
+
+    /// Its icon in the rail; none for your profile, which wears your picture.
+    fn glyph(self) -> Option<&'static str> {
+        match self {
+            Section::Profile => None,
+            Section::Voice => Some("mic"),
+            Section::Camera => Some("camera"),
+            Section::Appearance => Some("palette"),
+            Section::Sounds => Some("music"),
+            Section::Hotkeys => Some("keyboard"),
+            Section::InGame => Some("layers"),
+            Section::Privacy => Some("lock"),
+            Section::Advanced => Some("settings"),
+        }
+    }
+
+    /// Its name in the rail.
+    fn nav_label(self) -> &'static str {
+        match self {
+            Section::Profile => tr!("Profile", "Perfil"),
+            Section::Voice => tr!("Voice and sound", "Voz e som"),
+            Section::Camera => tr!("Camera", "Câmera"),
+            Section::Appearance => tr!("Appearance", "Aparência"),
+            Section::Sounds => tr!("Sounds", "Sons"),
+            Section::Hotkeys => tr!("Hotkeys", "Atalhos globais"),
+            Section::InGame => tr!("In game", "Durante o jogo"),
+            Section::Privacy => tr!("Privacy", "Privacidade"),
+            Section::Advanced => tr!("Advanced", "Avançado"),
+        }
+    }
+
+    /// Its title over it.
+    fn heading(self) -> &'static str {
+        match self {
+            Section::Profile => tr!("Your profile", "Seu perfil"),
+            Section::Voice => tr!("Voice and sound", "Voz e som"),
+            Section::Camera => tr!("Camera and background", "Câmera e fundo"),
+            Section::Appearance => tr!("Appearance and language", "Aparência e idioma"),
+            Section::Sounds => tr!("Sounds", "Sons"),
+            Section::Hotkeys => tr!("Hotkeys", "Atalhos globais"),
+            Section::InGame => tr!("Overlay, replays and drawing", "Sobreposição, clipes e rabiscos"),
+            Section::Privacy => tr!("Private messages", "Mensagens privadas"),
+            Section::Advanced => tr!("Advanced", "Avançado"),
+        }
+    }
+}
+
+/// What a device list calls the system's own choice.
+pub(crate) fn system_default_label() -> &'static str {
+    if cfg!(windows) { tr!("Windows default", "Padrão do Windows") } else { tr!("System default", "Padrão do sistema") }
+}
+
+/// Where the meter's bar ends for a microphone level: the old client's scale, sqrt(rms / 0.25).
+fn meter_position(rms: f32) -> f32 {
+    (rms / 0.25).sqrt().clamp(0., 1.)
+}
+
+/// The palettes' swatches and the colour themes' page shades, which depend only on the window's
+/// light or dark and the custom colours: worked out once for those, not on every draw.
+#[derive(Clone, Copy)]
+struct Swatches {
+    custom: Option<CustomColors>,
+    /// Background, surface and accent, in `theme::palettes`' order.
+    palettes: [[gpui::Hsla; 3]; 10],
+    /// In `Scene::ALL`'s order.
+    pages: [gpui::Hsla; 7],
+}
+
+/// A setting a switch turns on and off: how to read it, and how to set it.
+#[derive(Clone, Copy)]
+struct Flag {
+    get: fn(&Stored) -> bool,
+    set: fn(&mut Stored, bool),
+}
+
+/// The setting that is the field of this name: `flag!(echo_cancellation)`.
+macro_rules! flag {
+    ($field:ident) => {
+        Flag { get: |p| p.$field, set: |p, on| p.$field = on }
+    };
 }
 
 pub struct Settings {
@@ -67,12 +177,17 @@ pub struct Settings {
     /// The custom colour whose picker is open, and where the picker stands on it.
     picking: Option<(usize, [f32; 3])>,
     /// Each colour theme's picture drawn small for its swatch: None while it is drawn.
-    scene_previews: std::collections::HashMap<&'static str, Option<std::sync::Arc<gpui::RenderImage>>>,
+    scene_previews: std::collections::HashMap<Scene, Option<std::sync::Arc<gpui::RenderImage>>>,
+    swatches: Option<Swatches>,
     appearance: WindowAppearance,
     test_steps: Vec<diagnose::Step>,
     test_outcome: Option<diagnose::Outcome>,
     testing: bool,
-    _meter: Task<()>,
+    /// The microphone's level as the meter last drew it, in hundredths of the bar, and the gate.
+    drawn_level: (u8, bool),
+    /// Reads the microphone while Voice shows.
+    _meter: Option<Task<()>>,
+    _subs: Vec<gpui::Subscription>,
 }
 
 impl EventEmitter<Dismiss> for Settings {}
@@ -87,7 +202,7 @@ impl Focusable for Settings {
 pub fn open(voice: Option<Entity<Voice>>, session: Entity<Session>, server: WeakEntity<ServerView>, window: &mut Window, cx: &mut App) {
     let appearance = window.appearance();
     let view = cx.new(|cx| Settings::new(voice, session, server, appearance, cx));
-    overlay::open_dialog(view, window, cx);
+    overlay::open_fixed_dialog(view, Settings::size, window, cx);
 }
 
 impl Settings {
@@ -124,25 +239,22 @@ impl Settings {
             f
         };
         let custom = [field(0, c.bg, cx), field(1, c.surface, cx), field(2, c.text, cx), field(3, c.accent, cx)];
-        cx.observe(&session, |_, _, cx| cx.notify()).detach();
+        // The dialog is drawn cached (`overlay::open_fixed_dialog`), so whatever it shows from
+        // outside itself says when it changed: the settings, the session and the call, the
+        // updater, the hotkeys' registration and the game being played.
+        let mut subs = vec![
+            cx.observe(&session, |_, _, cx| cx.notify()),
+            cx.observe_global::<crate::prefs::Prefs>(|_, cx| cx.notify()),
+            cx.observe_global::<crate::ui::hotkeys::Hotkeys>(|_, cx| cx.notify()),
+            cx.observe_global::<crate::activity::Playing>(|_, cx| cx.notify()),
+        ];
+        if let Some(voice) = &voice {
+            subs.push(cx.observe(voice, |_, _, cx| cx.notify()));
+        }
+        if let Some(updater) = crate::ui::updates::handle(cx) {
+            subs.push(cx.observe(&updater, |_, _, cx| cx.notify()));
+        }
         let profile = profile::Profile::new(&session, cx);
-        let meter = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(60)).await;
-                let ok = this.update(cx, |s, cx| {
-                    if s.section == Section::Voice {
-                        let a = audio::audio();
-                        let l = a.mic.level.take();
-                        s.level = l.max(s.level * 0.8);
-                        s.gate_open = a.mic.open.load(std::sync::atomic::Ordering::Relaxed);
-                        cx.notify();
-                    }
-                });
-                if ok.is_err() {
-                    break;
-                }
-            }
-        });
         let mut s = Settings {
             focus: cx.focus_handle(),
             section: Section::Voice,
@@ -160,11 +272,14 @@ impl Settings {
             custom,
             picking: None,
             scene_previews: Default::default(),
+            swatches: None,
             appearance,
             test_steps: Vec::new(),
             test_outcome: None,
             testing: false,
-            _meter: meter,
+            drawn_level: (0, false),
+            _meter: None,
+            _subs: subs,
         };
         s.enter(Section::Profile, cx);
         s.load_devices(cx);
@@ -185,16 +300,49 @@ impl Settings {
         .detach();
     }
 
+    /// The dialog's size: as wide as it is, and a fixed height (the rail stays put while sections
+    /// of different lengths come and go) that a short window shrinks.
+    fn size(window: &Window) -> Size<Pixels> {
+        gpui::size(px(DIALOG_W), (window.viewport_size().height * 0.88).min(px(700.)))
+    }
+
     fn enter(&mut self, section: Section, cx: &mut Context<Self>) {
         self.section = section;
-        // The microphone only while its meter shows; the camera only while its preview does.
-        self._mic = (section == Section::Voice).then(|| audio::audio().acquire_mic());
+        // The microphone and its meter only while they show; the camera only while its preview
+        // does.
+        let voice = section == Section::Voice;
+        self._mic = voice.then(|| audio::audio().acquire_mic());
+        self._meter = voice.then(|| Self::meter(cx));
         if section == Section::Camera {
             self.start_preview(cx);
         } else {
             self.stop_preview(cx);
         }
         cx.notify();
+    }
+
+    /// Reads the microphone's level for the meter. It falls back gently, as the old client's did,
+    /// and the section is drawn again only when the bar would move a step or the gate opens or
+    /// shuts, not on every reading.
+    fn meter(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(60)).await;
+                let ok = this.update(cx, |s, cx| {
+                    let a = audio::audio();
+                    s.level = a.mic.level.take().max(s.level * 0.8);
+                    s.gate_open = a.mic.open.load(std::sync::atomic::Ordering::Relaxed);
+                    let drawn = ((meter_position(s.level) * 100.).round() as u8, s.gate_open);
+                    if drawn != s.drawn_level {
+                        s.drawn_level = drawn;
+                        cx.notify();
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
     }
 
     fn start_preview(&mut self, cx: &mut Context<Self>) {
@@ -275,7 +423,7 @@ impl Settings {
         if v.iter().all(|x| hex(x).is_some()) {
             let ct = CustomTheme { bg: v[0].clone(), surface: v[1].clone(), text: v[2].clone(), accent: v[3].clone() };
             set_prefs(cx, |p| {
-                p.theme = "custom".into();
+                p.theme = Choice::Custom.key().into();
                 p.custom_theme = Some(ct);
             });
         }
@@ -299,8 +447,8 @@ impl Settings {
         cx.notify();
     }
 
-    fn pick_palette(&mut self, name: &str, cx: &mut Context<Self>) {
-        if name == "custom" && prefs(cx).custom_theme.is_none() {
+    fn pick_palette(&mut self, choice: Choice, cx: &mut Context<Self>) {
+        if choice == Choice::Custom && prefs(cx).custom_theme.is_none() {
             // Custom starts from the palette in use.
             let t = current();
             let to = |c: gpui::Hsla| {
@@ -314,10 +462,9 @@ impl Settings {
             }
             self.apply_custom(cx);
         } else {
-            let n = name.to_string();
-            set_prefs(cx, |p| p.theme = n);
+            set_prefs(cx, |p| p.theme = choice.key().into());
         }
-        if name != "custom" {
+        if choice != Choice::Custom {
             self.picking = None;
         } else if self.picking.is_none() {
             // Straight to the accent, the colour most often wanted changed.
@@ -329,135 +476,80 @@ impl Settings {
     // Sections.
 
     fn voice_section(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let p = prefs(cx).clone();
-        let input_name = self
-            .inputs
-            .iter()
-            .find(|d| d.id == p.voice_input_id)
-            .map(|d| d.name.clone())
-            .unwrap_or_else(|| tr!("Windows default", "Padrão do Windows").into());
-        let output_name = self
-            .outputs
-            .iter()
-            .find(|d| d.id == p.voice_output_id)
-            .map(|d| d.name.clone())
-            .unwrap_or_else(|| tr!("Windows default", "Padrão do Windows").into());
-        let mut ins = vec![(String::new(), tr!("Windows default", "Padrão do Windows").to_string())];
-        ins.extend(self.inputs.iter().map(|d| (d.id.clone(), d.name.clone())));
-        let mut outs = vec![(String::new(), tr!("Windows default", "Padrão do Windows").to_string())];
-        outs.extend(self.outputs.iter().map(|d| (d.id.clone(), d.name.clone())));
-        let gate = gate_threshold(p.mic_sensitivity);
-        // The meter's scale, the old client's: sqrt(rms / 0.25).
-        let pos = |rms: f32| (rms / 0.25).sqrt().clamp(0., 1.);
-        let level = pos(self.level);
+        let p = prefs(cx);
+        let (gain, sensitivity, noise) = (p.mic_gain, p.mic_sensitivity, (p.noise_suppression, p.noise_suppressor));
+        // A device that is gone shows, and is ticked, as the system's default the call falls back to.
+        let known = |list: &[DeviceInfo], id: &str| if list.iter().any(|d| d.id == id) { id.to_string() } else { String::new() };
+        let (input, output) = (known(&self.inputs, &p.voice_input_id), known(&self.outputs, &p.voice_output_id));
+        let devices = |list: &[DeviceInfo]| {
+            std::iter::once((String::new(), system_default_label().to_string()))
+                .chain(list.iter().map(|d| (d.id.clone(), d.name.clone())))
+                .collect::<Vec<_>>()
+        };
+        let (ins, outs) = (devices(&self.inputs), devices(&self.outputs));
+        let gate = gate_threshold(sensitivity);
+        let (level, gate_open) = (f32::from(self.drawn_level.0) / 100., self.drawn_level.1);
+        let gate_range = Range { lowest: Some(tr!("Off", "Desligada")), ..Range::new(0., 100., 1., "") };
         div()
             .flex()
             .flex_col()
             .gap(px(18.))
-            .child(row_field(
+            .child(field(
                 tr!("Microphone", "Microfone"),
-                select("mic", input_name, ins, t, cx, |_, id, cx| {
+                select("mic", &input, ins, system_default_label(), t, cx, |_, id, cx| {
                     set_prefs(cx, |p| p.voice_input_id = id);
                     apply_mic_prefs(cx);
                 }),
+                t,
             ))
-            .child(row_field(
+            .child(field(
                 tr!("Speakers or headphones", "Alto-falantes ou fones"),
-                select("out", output_name, outs, t, cx, |_, id, cx| {
+                select("out", &output, outs, system_default_label(), t, cx, |_, id, cx| {
                     set_prefs(cx, |p| p.voice_output_id = id.clone());
                     audio::audio().set_output(&id);
                 }),
+                t,
             ))
+            .child(level_slider("mic-gain", tr!("Input volume", "Volume de entrada"), gain as f32, Range::volume(200.), t, |v, cx| {
+                set_prefs(cx, |p| p.mic_gain = v as u32);
+                apply_mic_levels(cx);
+            }))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .child(label(tr!("Input volume", "Volume de entrada"), t))
-                            .child(mono(format!("{}%", p.mic_gain), if p.mic_gain > 100 { t.caution } else { t.text2 })),
-                    )
-                    .child(slider(
-                        "mic-gain",
-                        Slider {
-                            value: p.mic_gain as f32 / 200.,
-                            mark: Some(0.5),
-                            color: if p.mic_gain > 100 { t.caution } else { t.accent },
-                        },
-                        t,
-                        cx,
-                        |_, v, cx| {
-                            set_prefs(cx, |p| p.mic_gain = ((v * 200.) / 5.).round() as u32 * 5);
-                            apply_mic_levels(cx);
-                        },
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(div().flex().justify_between().child(label(tr!("Input sensitivity", "Sensibilidade de entrada"), t)).child(
-                        mono(
-                            if p.mic_sensitivity == 0 { tr!("Off", "Desligada").to_string() } else { p.mic_sensitivity.to_string() },
-                            t.text2,
-                        ),
-                    ))
-                    .child(slider(
-                        "mic-gate",
-                        Slider { value: p.mic_sensitivity as f32 / 100., mark: None, color: t.accent },
-                        t,
-                        cx,
-                        |_, v, cx| {
-                            set_prefs(cx, |p| p.mic_sensitivity = (v * 100.).round() as u32);
-                            apply_mic_levels(cx);
-                        },
-                    ))
-                    // The live meter, with the gate's threshold on it.
-                    .child(
-                        div()
-                            .relative()
-                            .h(px(8.))
-                            .rounded(px(4.))
-                            .bg(t.well)
-                            .overflow_hidden()
-                            .child(
-                                div().absolute().left_0().top_0().h_full().rounded(px(4.)).w(gpui::relative(level)).bg(if self.gate_open {
-                                    t.success
-                                } else {
-                                    t.text3
-                                }),
-                            )
-                            .when(gate > 0., |d| {
-                                d.child(div().absolute().top_0().h_full().w(px(2.)).bg(t.caution).left(gpui::relative(pos(gate))))
-                            }),
-                    )
-                    .child(caption(
-                        if p.mic_sensitivity == 0 {
-                            tr!(
-                                "Everything the microphone hears is sent. Raise it to cut out background noise between words.",
-                                "Tudo o que o microfone capta é enviado. Aumente para cortar o ruído de fundo entre as palavras."
-                            )
-                        } else {
-                            tr!("Below the amber line, nothing is sent.", "Abaixo da linha âmbar, nada é enviado.")
-                        },
-                        t.text3,
-                    )),
+                level_slider(
+                    "mic-gate",
+                    tr!("Input sensitivity", "Sensibilidade de entrada"),
+                    sensitivity as f32,
+                    gate_range,
+                    t,
+                    |v, cx| {
+                        set_prefs(cx, |p| p.mic_sensitivity = v as u32);
+                        apply_mic_levels(cx);
+                    },
+                )
+                // The live meter, with the gate's threshold on it.
+                .child(progress_bar(level, 8., if gate_open { t.success } else { t.text3 }, t).when(gate > 0., |d| {
+                    d.child(div().absolute().top_0().h_full().w(px(2.)).bg(t.caution).left(gpui::relative(meter_position(gate))))
+                }))
+                .child(caption(
+                    if sensitivity == 0 {
+                        tr!(
+                            "Everything the microphone hears is sent. Raise it to cut out background noise between words.",
+                            "Tudo o que o microfone capta é enviado. Aumente para cortar o ruído de fundo entre as palavras."
+                        )
+                    } else {
+                        tr!("Below the amber line, nothing is sent.", "Abaixo da linha âmbar, nada é enviado.")
+                    },
+                    t.text3,
+                )),
             )
             .child(toggle_row(
                 "echo",
                 tr!("Echo cancellation", "Cancelamento de eco"),
                 tr!("Stops others hearing themselves through your speakers.", "Evita que os outros se ouçam pelos seus alto-falantes."),
-                p.echo_cancellation,
+                flag!(echo_cancellation),
+                Some(|cx| apply_mic_prefs(cx)),
                 t,
                 cx,
-                |cx| {
-                    set_prefs(cx, |p| p.echo_cancellation = !p.echo_cancellation);
-                    apply_mic_prefs(cx);
-                },
             ))
             .child(toggle_row(
                 "auto-gain",
@@ -466,15 +558,12 @@ impl Settings {
                     "Evens out your voice, so a quiet microphone is heard as well as a loud one.",
                     "Iguala o volume da sua voz, para um microfone baixo ser ouvido tão bem quanto um alto."
                 ),
-                p.auto_gain,
+                flag!(auto_gain),
+                Some(|cx| apply_mic_prefs(cx)),
                 t,
                 cx,
-                |cx| {
-                    set_prefs(cx, |p| p.auto_gain = !p.auto_gain);
-                    apply_mic_prefs(cx);
-                },
             ))
-            .child(noise_row(&p, t, cx))
+            .child(noise_row(noise, t, cx))
             .child(toggle_row(
                 "confirm-join",
                 tr!("Ask before joining a voice channel", "Perguntar antes de entrar num canal de voz"),
@@ -482,10 +571,10 @@ impl Settings {
                     "A click on a voice channel asks first, so a stray one doesn't put you on the air.",
                     "Um clique num canal de voz pergunta antes, para um clique sem querer não te colocar no ar."
                 ),
-                p.confirm_voice_join,
+                flag!(confirm_voice_join),
+                None,
                 t,
                 cx,
-                |cx| set_prefs(cx, |p| p.confirm_voice_join = !p.confirm_voice_join),
             ))
             .child(toggle_row(
                 "confirm-server-switch",
@@ -494,10 +583,10 @@ impl Settings {
                     "Going to another server keeps you in your voice channel or call; answering or making a call there ends it, so that asks first.",
                     "Ir para outro servidor mantém você no canal de voz ou na chamada; atender ou fazer uma chamada lá encerra ela, então isso pergunta antes."
                 ),
-                p.confirm_server_switch,
+                flag!(confirm_server_switch),
+                None,
                 t,
                 cx,
-                |cx| set_prefs(cx, |p| p.confirm_server_switch = !p.confirm_server_switch),
             ))
             .child(toggle_row(
                 "join-muted",
@@ -506,43 +595,54 @@ impl Settings {
                     "Your microphone starts off in every voice channel and call, switching rooms included; unmute when you want to talk.",
                     "Seu microfone começa desligado em todo canal de voz e chamada, inclusive ao trocar de sala; desmute quando quiser falar."
                 ),
-                p.join_muted,
+                flag!(join_muted),
+                None,
                 t,
                 cx,
-                |cx| set_prefs(cx, |p| p.join_muted = !p.join_muted),
             ))
             .into_any_element()
     }
 
     fn camera_section(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let p = prefs(cx).clone();
-        let cam_name = self.cameras.iter().find(|d| d.id == p.voice_camera_id).map(|d| d.name.clone()).unwrap_or_else(|| {
-            self.cameras.first().map(|c| c.name.clone()).unwrap_or_else(|| tr!("No camera found", "Nenhuma câmera encontrada").into())
-        });
-        let cams: Vec<(String, String)> = self.cameras.iter().map(|d| (d.id.clone(), d.name.clone())).collect();
+        let p = prefs(cx);
+        // A saved camera that is gone falls back to the first, as the capture does.
+        let picked = self.cameras.iter().find(|d| d.id == p.voice_camera_id).or(self.cameras.first()).map(|d| d.id.clone());
         let current_bg = p.camera_background.clone();
+        let cams: Vec<(String, String)> = self.cameras.iter().map(|d| (d.id.clone(), d.name.clone())).collect();
         let grid = crate::ui::camera::backgrounds(&current_bg, false, t, cx, |s: &mut Settings, bg, cx| s.set_background(bg, cx));
         let blur = if let Background::Blur { strength } = current_bg { Some(strength) } else { None };
+        let me = cx.entity().downgrade();
         div()
             .flex()
             .flex_col()
             .gap(px(18.))
             // As wide as the section, in the camera's own shape: the whole picture, no bars.
             .child(self.preview.fitted(SECTION_W, 380., t, cx))
-            .child(row_field(tr!("Camera", "Câmera"), select("camera", cam_name, cams, t, cx, |s: &mut Settings, id, cx| s.set_camera(id, cx))))
-            .child(div().flex().flex_col().gap(px(8.)).child(label(tr!("Background", "Fundo"), t)).child(grid))
+            .child(field(
+                tr!("Camera", "Câmera"),
+                select(
+                    "camera",
+                    picked.as_deref().unwrap_or_default(),
+                    cams,
+                    tr!("No camera found", "Nenhuma câmera encontrada"),
+                    t,
+                    cx,
+                    |s: &mut Settings, id, cx| s.set_camera(id, cx),
+                ),
+                t,
+            ))
+            .child(group(tr!("Background", "Fundo"), grid, t))
             .when_some(blur, |d, strength| {
-                d.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .child(div().flex().justify_between().child(label(tr!("Blur strength", "Intensidade do desfoque"), t)).child(mono(strength.to_string(), t.text2)))
-                        .child(slider("blur", Slider { value: (strength as f32 - 2.) / 28., mark: None, color: t.accent }, t, cx, |s: &mut Settings, v, cx| {
-                            let strength = (2. + v * 28.).round() as u32;
-                            s.set_background(Background::Blur { strength }, cx);
-                        })),
-                )
+                d.child(level_slider(
+                    "blur",
+                    tr!("Blur strength", "Intensidade do desfoque"),
+                    strength as f32,
+                    Range::new(2., 30., 1., ""),
+                    t,
+                    move |v, cx| {
+                        let _ = me.update(cx, |s, cx| s.set_background(Background::Blur { strength: v as u32 }, cx));
+                    },
+                ))
             })
             .child(caption(
                 tr!(
@@ -554,112 +654,112 @@ impl Settings {
             .into_any_element()
     }
 
+    /// The palettes' swatches and the colour themes' page shades for the custom colours in use.
+    fn swatches(&mut self, custom: Option<CustomColors>) -> Swatches {
+        match self.swatches {
+            Some(s) if s.custom == custom => s,
+            _ => {
+                let s = Swatches {
+                    custom,
+                    palettes: theme::palettes().map(|(choice, _)| theme::swatches(choice, self.appearance, custom.as_ref())),
+                    pages: Scene::ALL.map(|scene| Theme::new(Choice::Scene(scene), self.appearance, None).base),
+                };
+                self.swatches = Some(s);
+                s
+            }
+        }
+    }
+
     fn appearance_section(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let p = prefs(cx).clone();
+        let p = prefs(cx);
         let custom = p.custom_theme.as_ref().and_then(CustomColors::from_settings);
+        let (picked, app_icon, scale) = (Choice::of(&p.theme), p.app_icon.clone(), p.ui_scale);
+        let swatches = self.swatches(custom);
+        let hover = t.stroke_strong;
+        let ring = t.accent_text;
+        // A choice in a grid: its picture, framed in the accent once picked, over its name.
+        let tile = |id: gpui::ElementId, width: f32, on: bool, size: f32, name: &'static str, picture: gpui::Div, t: &Theme| {
+            pressable(id, None, t)
+                .w(px(width))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(6.))
+                .rounded(px(radius::CONTROL))
+                .focus_visible(move |s| s.bg(ring.opacity(0.16)))
+                .child(picture)
+                .child(div().w_full().text_center().text_size(px(size)).text_color(if on { t.text } else { t.text2 }).child(name))
+        };
+        let frame = |on: bool| {
+            div().border_2().border_color(if on { t.accent } else { t.stroke }).when(!on, |d| d.hover(move |s| s.border_color(hover)))
+        };
         let mut grid = div().flex().flex_wrap().gap(px(10.));
-        for (name, title) in theme::palettes() {
-            let on = p.theme == name;
-            let [bg, surface, accent] = theme::swatches(name, self.appearance, custom.as_ref());
-            let hover = t.stroke_strong;
+        for (i, (choice, title)) in theme::palettes().into_iter().enumerate() {
+            let on = picked == choice;
+            let [bg, surface, accent] = swatches.palettes[i];
+            let preview = frame(on)
+                .w_full()
+                .h(px(54.))
+                .rounded(px(radius::CONTROL))
+                .overflow_hidden()
+                .flex()
+                .child(div().flex_1().bg(bg))
+                .child(div().flex_1().bg(surface))
+                .child(div().w(px(22.)).bg(accent));
             grid = grid.child(
-                div()
-                    .id(gpui::ElementId::Name(format!("palette-{name}").into()))
-                    .w(px(112.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .cursor_pointer()
-                    .child(
-                        div()
-                            .h(px(54.))
-                            .rounded(px(radius::CONTROL))
-                            .overflow_hidden()
-                            .border_2()
-                            .border_color(if on { t.accent } else { t.stroke })
-                            .when(!on, |d| d.hover(move |s| s.border_color(hover)))
-                            .flex()
-                            .child(div().flex_1().bg(bg))
-                            .child(div().flex_1().bg(surface))
-                            .child(div().w(px(22.)).bg(accent)),
-                    )
-                    .child(div().text_center().text_size(px(12.5)).text_color(if on { t.text } else { t.text2 }).child(title))
-                    .on_click(cx.listener(move |s, _, _, cx| s.pick_palette(name, cx))),
+                tile(gpui::ElementId::Name(format!("palette-{}", choice.key()).into()), 112., on, text::SWATCH.0, title, preview, t)
+                    .on_click(cx.listener(move |s, _, _, cx| s.pick_palette(choice, cx))),
             );
         }
         let mut scenes = div().flex().flex_wrap().gap(px(10.));
-        for (name, title) in theme::scenes() {
-            let on = p.theme == name;
-            let Some(b) = theme::scene_backdrop(name) else { continue };
-            let hover = t.stroke_strong;
+        for (i, scene) in Scene::ALL.into_iter().enumerate() {
+            let on = picked == Choice::Scene(scene);
+            let preview =
+                frame(on).w_full().h(px(54.)).p(px(2.)).rounded(px(radius::CONTROL)).child(self.scene_swatch(scene, swatches.pages[i], cx));
             scenes = scenes.child(
-                div()
-                    .id(gpui::ElementId::Name(format!("scene-{name}").into()))
-                    .w(px(112.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .cursor_pointer()
-                    .child(
-                        div()
-                            .h(px(54.))
-                            .p(px(2.))
-                            .rounded(px(radius::CONTROL))
-                            .border_2()
-                            .border_color(if on { t.accent } else { t.stroke })
-                            .when(!on, |d| d.hover(move |s| s.border_color(hover)))
-                            .child(self.scene_swatch(name, b, cx)),
-                    )
-                    .child(div().text_center().text_size(px(12.5)).text_color(if on { t.text } else { t.text2 }).child(title))
-                    .on_click(cx.listener(move |s, _, _, cx| s.pick_palette(name, cx))),
+                tile(gpui::ElementId::Name(format!("scene-{}", scene.key()).into()), 112., on, text::SWATCH.0, scene.title(), preview, t)
+                    .on_click(cx.listener(move |s, _, _, cx| s.pick_palette(Choice::Scene(scene), cx))),
             );
         }
         let mut icons = div().flex().flex_wrap().gap(px(10.));
         for (i, (key, title)) in crate::app_icon::all().into_iter().enumerate() {
-            let on = p.app_icon == key;
-            let hover = t.stroke_strong;
-            icons = icons.child(
-                div()
-                    .id(("app-icon", i))
-                    .w(px(76.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(6.))
-                    .cursor_pointer()
-                    .child(
-                        div()
-                            .p(px(3.))
-                            .rounded(px(18.))
-                            .border_2()
-                            .border_color(if on { t.accent } else { gpui::transparent_black() })
-                            .when(!on, |d| d.hover(move |s| s.border_color(hover)))
-                            .child(gpui::img(app_icon_image(key)).size(px(52.))),
-                    )
-                    .child(div().text_center().text_size(px(12.)).text_color(if on { t.text } else { t.text2 }).child(title))
-                    .on_click(cx.listener(move |_, _, window, cx| {
-                        set_prefs(cx, |p| p.app_icon = key.to_string());
-                        crate::ui::tray::apply_icon(Some(window.scale_factor()), cx);
-                    })),
-            );
+            let on = app_icon == key;
+            let picture = div()
+                .p(px(3.))
+                .rounded(px(18.))
+                .border_2()
+                .border_color(if on { t.accent } else { gpui::transparent_black() })
+                .when(!on, |d| d.hover(move |s| s.border_color(hover)))
+                .child(gpui::img(app_icon_image(key)).size(px(52.)));
+            icons = icons.child(tile(("app-icon", i).into(), 76., on, text::CAPTION.0, title, picture, t).on_click(cx.listener(
+                move |_, _, window, cx| {
+                    set_prefs(cx, |p| p.app_icon = key.to_string());
+                    crate::ui::tray::apply_icon(Some(window.scale_factor()), cx);
+                },
+            )));
         }
-        let scale = p.ui_scale;
+        let (scale_head, scale_slider) = level_parts(
+            "scale",
+            tr!("Interface size", "Tamanho da interface"),
+            scale as f32,
+            Range { mark: Some(100.), ..Range::new(70., 180., 5., "%") },
+            t,
+            |v, cx| set_prefs(cx, |p| p.ui_scale = v as u32),
+        );
         div()
             .flex()
             .flex_col()
             .gap(px(18.))
             .child(self.language_row(t, cx))
-            .child(div().flex().flex_col().gap(px(8.)).child(label(tr!("Colour palette", "Paleta de cores"), t)).child(grid))
-            .child(div().flex().flex_col().gap(px(8.)).child(label(tr!("Colour themes", "Temas coloridos"), t)).child(scenes).child(
-                caption(
-                    tr!(
-                        "A gradient behind the whole window. Each one comes with a name style (Profile) and an app icon.",
-                        "Um gradiente atrás da janela inteira. Cada um vem com um estilo de nome (Perfil) e um ícone do aplicativo."
-                    ),
-                    t.text3,
+            .child(group(tr!("Colour palette", "Paleta de cores"), grid, t))
+            .child(group(tr!("Colour themes", "Temas coloridos"), scenes, t).child(caption(
+                tr!(
+                    "A gradient behind the whole window. Each one comes with a name style (Profile) and an app icon.",
+                    "Um gradiente atrás da janela inteira. Cada um vem com um estilo de nome (Perfil) e um ícone do aplicativo."
                 ),
-            ))
-            .when(theme::scene_backdrop(&p.theme).is_some(), |d| {
+                t.text3,
+            )))
+            .when(matches!(picked, Choice::Scene(_)), |d| {
                 d.child(toggle_row(
                     "theme-effects",
                     tr!("Theme effects", "Efeitos do tema"),
@@ -667,41 +767,30 @@ impl Settings {
                         "Rain, snow, embers and clouds moving behind the panes. They stop while the window is in the background.",
                         "Chuva, neve, brasas e nuvens se movendo atrás dos painéis. Param quando a janela fica em segundo plano."
                     ),
-                    p.theme_effects,
+                    flag!(theme_effects),
+                    None,
                     t,
                     cx,
-                    |cx| set_prefs(cx, |p| p.theme_effects = !p.theme_effects),
                 ))
             })
-            .child(div().flex().flex_col().gap(px(8.)).child(label(tr!("App icon", "Ícone do aplicativo"), t)).child(icons))
-            .when(p.theme == "custom", |d| {
+            .child(group(tr!("App icon", "Ícone do aplicativo"), icons, t))
+            .when(picked == Choice::Custom, |d| {
                 let names = [tr!("Background", "Fundo"), tr!("Surface", "Superfície"), tr!("Text", "Texto"), tr!("Accent", "Destaque")];
                 let mut row = div().flex().gap(px(10.));
                 for (i, f) in self.custom.iter().enumerate() {
                     let color = hex(&f.read(cx).text()).map(|c| gpui::rgb(c).into()).unwrap_or(t.well);
                     let open = matches!(self.picking, Some((o, _)) if o == i);
                     let hover = t.text3;
-                    row = row.child(
-                        div().flex_1().flex().flex_col().gap(px(6.)).child(label(names[i], t)).child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .id(("custom-swatch", i))
-                                        .flex_none()
-                                        .size(px(28.))
-                                        .rounded(px(7.))
-                                        .cursor_pointer()
-                                        .when(open, |d| d.border_2().border_color(t.text))
-                                        .when(!open, |d| d.border_1().border_color(t.stroke_strong).hover(move |s| s.border_color(hover)))
-                                        .bg(color)
-                                        .on_click(cx.listener(move |s, _, _, cx| s.toggle_picker(i, cx))),
-                                )
-                                .child(f.clone()),
-                        ),
-                    );
+                    let swatch = pressable(("custom-swatch", i), None, t)
+                        .flex_none()
+                        .size(px(28.))
+                        .rounded(px(7.))
+                        .when(open, |d| d.border_2().border_color(t.text))
+                        .when(!open, |d| d.border_1().border_color(t.stroke_strong).hover(move |s| s.border_color(hover)))
+                        .focus_visible(move |s| s.border_2().border_color(ring))
+                        .bg(color)
+                        .on_click(cx.listener(move |s, _, _, cx| s.toggle_picker(i, cx)));
+                    row = row.child(field(names[i], div().flex().items_center().gap(px(6.)).child(swatch).child(f.clone()), t).flex_1());
                 }
                 let picker = self
                     .picking
@@ -709,93 +798,78 @@ impl Settings {
                 d.child(row).children(picker)
             })
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .child(label(tr!("Interface size", "Tamanho da interface"), t))
-                            .child(mono(format!("{scale}%"), t.text2)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .child(
-                                icon_button("smaller", "minus", t).tooltip(tip(tr!("Smaller", "Menor"), t)).on_click(
-                                    cx.listener(|_, _, _, cx| set_prefs(cx, |p| p.ui_scale = p.ui_scale.saturating_sub(5).max(70))),
-                                ),
-                            )
-                            .child(div().flex_1().child(slider(
-                                "scale",
-                                Slider { value: (scale as f32 - 70.) / 110., mark: Some(30. / 110.), color: t.accent },
-                                t,
-                                cx,
-                                |_, v, cx| set_prefs(cx, |p| p.ui_scale = ((70. + v * 110.) / 5.).round() as u32 * 5),
-                            )))
-                            .child(
-                                icon_button("bigger", "plus", t)
-                                    .tooltip(tip(tr!("Bigger", "Maior"), t))
-                                    .on_click(cx.listener(|_, _, _, cx| set_prefs(cx, |p| p.ui_scale = (p.ui_scale + 5).min(180)))),
-                            )
-                            .child(
-                                button("scale-reset", tr!("Reset", "Redefinir"), Kind::Subtle, t)
-                                    .on_click(cx.listener(|_, _, _, cx| set_prefs(cx, |p| p.ui_scale = 100))),
-                            ),
-                    ),
+                div().flex().flex_col().gap(px(8.)).child(scale_head).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            icon_button("smaller", "minus", t)
+                                .tooltip(tip(tr!("Smaller", "Menor"), t))
+                                .on_click(cx.listener(|_, _, _, cx| set_prefs(cx, |p| p.ui_scale = p.ui_scale.saturating_sub(5).max(70)))),
+                        )
+                        .child(div().flex_1().child(scale_slider))
+                        .child(
+                            icon_button("bigger", "plus", t)
+                                .tooltip(tip(tr!("Bigger", "Maior"), t))
+                                .on_click(cx.listener(|_, _, _, cx| set_prefs(cx, |p| p.ui_scale = (p.ui_scale + 5).min(180)))),
+                        )
+                        .child(
+                            button("scale-reset", tr!("Reset", "Redefinir"), Kind::Subtle, t)
+                                .on_click(cx.listener(|_, _, _, cx| set_prefs(cx, |p| p.ui_scale = 100))),
+                        ),
+                ),
             )
             .into_any_element()
     }
 
     /// A colour theme as its swatch shows it: the gradient, darkened as the page, and its
     /// picture over or under that, drawn small off the main thread the first time.
-    fn scene_swatch(&mut self, name: &'static str, b: theme::Backdrop, cx: &mut Context<Self>) -> gpui::Div {
+    fn scene_swatch(&mut self, scene: Scene, page: gpui::Hsla, cx: &mut Context<Self>) -> gpui::Div {
         // Laid out as a window eight times the swatch, so the picture keeps its proportions.
         const SIZE: (f32, f32) = (896., 432.);
-        if !self.scene_previews.contains_key(name) {
-            self.scene_previews.insert(name, None);
+        if let std::collections::hash_map::Entry::Vacant(e) = self.scene_previews.entry(scene) {
+            e.insert(None);
             let scale = 2;
             cx.spawn(async move |this, cx| {
                 let image =
-                    cx.background_executor().spawn(async move { crate::ui::scene_fx::draw(name, SIZE, (112 * scale, 54 * scale)) }).await;
+                    cx.background_executor().spawn(async move { crate::ui::scene_fx::draw(scene, SIZE, (112 * scale, 54 * scale)) }).await;
                 let _ = this.update(cx, |s, cx| {
-                    s.scene_previews.insert(name, image);
+                    s.scene_previews.insert(scene, image);
                     cx.notify();
                 });
             })
             .detach();
         }
-        let dark = Theme::new(name, self.appearance, None).base;
+        let spec = scene.spec();
         let picture = self
             .scene_previews
-            .get(name)
+            .get(&scene)
             .cloned()
             .flatten()
             .map(|i| gpui::img(i).absolute().inset_0().size_full().rounded(px(radius::CONTROL - 4.)));
-        let under = crate::ui::scene_fx::under_the_page(name);
-        let (art_under, art_over) = if under { (picture, None) } else { (None, picture) };
+        let (art_under, art_over) = if spec.art_under { (picture, None) } else { (None, picture) };
         div()
             .relative()
             .size_full()
             .rounded(px(radius::CONTROL - 4.))
             .overflow_hidden()
-            .child(crate::ui::backdrop::fill(b, 112., 54., cx).rounded(px(radius::CONTROL - 4.)))
+            .child(crate::ui::backdrop::fill(spec.backdrop, 112., 54., cx).rounded(px(radius::CONTROL - 4.)))
             .children(art_under)
-            .child(div().absolute().inset_0().rounded(px(radius::CONTROL - 4.)).bg(dark))
+            .child(div().absolute().inset_0().rounded(px(radius::CONTROL - 4.)).bg(page))
             .children(art_over)
     }
 
     fn language_row(&mut self, t: &Theme, cx: &mut Context<Self>) -> gpui::Div {
         use crate::i18n;
-        let setting = prefs(cx).language.clone();
-        let picked = if setting.is_empty() { "" } else { i18n::code(i18n::resolve(&setting)) };
-        let choices: Vec<(&'static str, SharedString)> =
-            vec![("", tr!("System", "Sistema").into()), ("en", "English".into()), ("pt", "Português".into())];
-        let hint = if picked.is_empty() {
+        let setting = prefs(cx).language;
+        let picked = setting.as_str();
+        let choices: Vec<(&'static str, SharedString)> = vec![
+            (Language::System.as_str(), tr!("System", "Sistema").into()),
+            (Language::En.as_str(), "English".into()),
+            (Language::Pt.as_str(), "Português".into()),
+        ];
+        let hint = if setting == Language::System {
             tr!(
                 "Portuguese when Windows is in Portuguese, English otherwise.",
                 "Português quando o Windows está em português, inglês nos outros casos."
@@ -803,22 +877,18 @@ impl Settings {
         } else {
             tr!("Changes the whole window right away.", "Muda a janela inteira na hora.")
         };
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(label(tr!("Language", "Idioma"), t))
-            .child(div().w(px(360.)).child(segmented("language", choices, picked, t, cx, |_, code, _, cx| {
-                set_prefs(cx, |p| p.language = code.into());
-                i18n::set(i18n::resolve(code));
-                // Text is looked up as it is drawn, so drawing every window again is enough.
-                cx.refresh_windows();
-            })))
-            .child(caption(hint, t.text3))
+        let picker = segmented("language", choices, picked, t, cx, |_, code, _, cx| {
+            let language = Language::from(code);
+            set_prefs(cx, |p| p.language = language);
+            i18n::set(i18n::resolve(language));
+            // Text is looked up as it is drawn, so drawing every window again is enough.
+            cx.refresh_windows();
+        });
+        group(tr!("Language", "Idioma"), div().w(px(360.)).child(picker), t).child(caption(hint, t.text3))
     }
 
     fn sounds_section(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let p = prefs(cx).clone();
+        let (sound, soundpad) = (prefs(cx).sound_volume, prefs(cx).soundpad_volume);
         div()
             .flex()
             .flex_col()
@@ -830,10 +900,10 @@ impl Settings {
                     "Short tones when you connect, when someone joins or leaves, when a stream starts or stops, and when you mute or deafen.",
                     "Toques curtos quando você conecta, quando alguém entra ou sai, quando uma transmissão começa ou para, e quando você silencia o microfone ou o som."
                 ),
-                p.voice_sounds,
+                flag!(voice_sounds),
+                None,
                 t,
                 cx,
-                |cx| set_prefs(cx, |p| p.voice_sounds = !p.voice_sounds),
             ))
             .child(toggle_row(
                 "mention",
@@ -842,10 +912,10 @@ impl Settings {
                     "A chime when someone @mentions you in a channel you don't have open.",
                     "Um aviso sonoro quando alguém te @menciona num canal que você não está vendo."
                 ),
-                p.mention_sound,
+                flag!(mention_sound),
+                None,
                 t,
                 cx,
-                |cx| set_prefs(cx, |p| p.mention_sound = !p.mention_sound),
             ))
             .child(toggle_row(
                 "message",
@@ -854,59 +924,27 @@ impl Settings {
                     "A soft tone when someone writes in a channel you aren't looking at. Channels you muted stay quiet.",
                     "Um toque suave quando alguém escreve num canal que você não está vendo. Canais silenciados ficam quietos."
                 ),
-                p.message_sound,
+                flag!(message_sound),
+                None,
                 t,
                 cx,
-                |cx| set_prefs(cx, |p| p.message_sound = !p.message_sound),
             ))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .child(label(tr!("Sound effects volume", "Volume dos efeitos sonoros"), t))
-                            .child(mono(format!("{}%", p.sound_volume), if p.sound_volume > 100 { t.caution } else { t.text2 })),
-                    )
-                    .child(slider(
-                        "sound-volume",
-                        Slider {
-                            value: p.sound_volume as f32 / 200.,
-                            mark: Some(0.5),
-                            color: if p.sound_volume > 100 { t.caution } else { t.accent },
-                        },
-                        t,
-                        cx,
-                        |_, v, cx| set_prefs(cx, |p| p.sound_volume = ((v * 200.) / 5.).round() as u32 * 5),
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .child(label(tr!("Soundboard volume", "Volume do painel de sons"), t))
-                            .child(mono(format!("{}%", p.soundpad_volume), if p.soundpad_volume > 100 { t.caution } else { t.text2 })),
-                    )
-                    .child(slider(
-                        "soundpad",
-                        Slider {
-                            value: p.soundpad_volume as f32 / 350.,
-                            mark: Some(100. / 350.),
-                            color: if p.soundpad_volume > 100 { t.caution } else { t.accent },
-                        },
-                        t,
-                        cx,
-                        |_, v, cx| set_prefs(cx, |p| p.soundpad_volume = ((v * 350.) / 5.).round() as u32 * 5),
-                    )),
-            )
+            .child(level_slider(
+                "sound-volume",
+                tr!("Sound effects volume", "Volume dos efeitos sonoros"),
+                sound as f32,
+                Range::volume(200.),
+                t,
+                |v, cx| set_prefs(cx, |p| p.sound_volume = v as u32),
+            ))
+            .child(level_slider(
+                "soundpad",
+                tr!("Soundboard volume", "Volume do painel de sons"),
+                soundpad as f32,
+                Range::volume(350.),
+                t,
+                |v, cx| set_prefs(cx, |p| p.soundpad_volume = v as u32),
+            ))
             .child(
                 div()
                     .flex()
@@ -940,41 +978,30 @@ impl Settings {
             let combo = Combo::parse(prefs(cx).hotkey(&server, action));
             let problem = combo.and(hotkeys::failure(action, cx));
             let (s1, s2) = (server.clone(), server.clone());
+            let controls = div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(match combo {
+                    Some(c) => hotkeys::keys(&c.keycaps(), t),
+                    None => mono(tr!("Not set", "Sem atalho"), t.text3),
+                })
+                .child(
+                    button(id, if combo.is_some() { tr!("Change", "Trocar") } else { tr!("Set", "Definir") }, Kind::Standard, t)
+                        .on_click(move |_, window, cx| hotkeys::edit(action, what, s1.clone(), window, cx)),
+                )
+                .when(combo.is_some(), |d| {
+                    d.child(
+                        button((id, 1usize), tr!("Clear", "Limpar"), Kind::Subtle, t)
+                            .on_click(move |_, _, cx| hotkeys::bind(action, &s2, "", cx)),
+                    )
+                });
             list = list.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
+                card(t)
                     .px(px(14.))
                     .py(px(12.))
-                    .rounded(px(radius::CARD))
-                    .bg(t.layer)
-                    .border_1()
                     .border_color(if problem.is_some() { t.critical.opacity(0.5) } else { t.stroke })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .gap(px(2.))
-                            .child(body(what, t.text))
-                            .when_some(problem, |d, f| d.child(caption(f.message(), t.critical))),
-                    )
-                    .child(match combo {
-                        Some(c) => hotkeys::keys(&c.keycaps(), t),
-                        None => mono(tr!("Not set", "Sem atalho"), t.text3),
-                    })
-                    .child(
-                        button(id, if combo.is_some() { tr!("Change", "Trocar") } else { tr!("Set", "Definir") }, Kind::Standard, t)
-                            .on_click(move |_, window, cx| hotkeys::edit(action, what, s1.clone(), window, cx)),
-                    )
-                    .when(combo.is_some(), |d| {
-                        d.child(
-                            button((id, 1usize), tr!("Clear", "Limpar"), Kind::Subtle, t)
-                                .on_click(move |_, _, cx| hotkeys::bind(action, &s2, "", cx)),
-                        )
-                    }),
+                    .child(setting_row(what, problem.map(|f| caption(f.message(), t.critical)), controls, t)),
             );
         }
         div()
@@ -1008,22 +1035,23 @@ impl Settings {
     }
 
     fn in_game_section(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let p = prefs(cx).clone();
-        let corners = [
-            ("top-left", tr!("Top left", "Em cima, à esquerda")),
-            ("top-right", tr!("Top right", "Em cima, à direita")),
-            ("bottom-left", tr!("Bottom left", "Embaixo, à esquerda")),
-            ("bottom-right", tr!("Bottom right", "Embaixo, à direita")),
-        ];
-        let corner = corners.iter().find(|c| c.0 == p.overlay_corner).unwrap_or(&corners[0]).1.to_string();
-        let lengths: Vec<(u32, SharedString)> = [15u32, 30, 60].into_iter().map(|s| (s, format!("{s} s").into())).collect();
+        let p = prefs(cx);
+        let (share_activity, overlay, replay, replay_seconds, corner) =
+            (p.share_activity, p.overlay_enabled, p.replay_enabled, p.replay_seconds, p.overlay_corner);
         let replay_keys = Combo::parse(p.hotkey("", HotkeyAction::Replay)).map(|c| c.keycaps().join(" + "));
-        let group = |name: &'static str| div().pt(px(6.)).child(label(name, t));
+        let corners = [
+            (OverlayCorner::TopLeft, tr!("Top left", "Em cima, à esquerda")),
+            (OverlayCorner::TopRight, tr!("Top right", "Em cima, à direita")),
+            (OverlayCorner::BottomLeft, tr!("Bottom left", "Embaixo, à esquerda")),
+            (OverlayCorner::BottomRight, tr!("Bottom right", "Embaixo, à direita")),
+        ];
+        let lengths: Vec<(u32, SharedString)> = [15u32, 30, 60].into_iter().map(|s| (s, format!("{s} s").into())).collect();
+        let heading = |name: &'static str| div().pt(px(6.)).child(label(name, t));
         div()
             .flex()
             .flex_col()
             .gap(px(14.))
-            .child(group(tr!("Playing now", "Jogando agora")))
+            .child(heading(tr!("Playing now", "Jogando agora")))
             .child(toggle_row(
                 "share-activity",
                 tr!("Show what I'm playing", "Mostrar o que estou jogando"),
@@ -1031,17 +1059,14 @@ impl Settings {
                     "The game you have open shows beside your name, as \"Playing VALORANT\", found among the programs running on this computer. Only its name leaves the computer, and it also counts in your server's year in review.",
                     "O jogo que você está jogando aparece ao lado do seu nome, como \"Jogando VALORANT\", achado entre os programas abertos neste computador. Só o nome dele sai do computador, e ele também entra na Retrospectiva do servidor."
                 ),
-                p.share_activity,
+                flag!(share_activity),
+                Some(crate::activity::announce),
                 t,
                 cx,
-                |cx| {
-                    set_prefs(cx, |p| p.share_activity = !p.share_activity);
-                    crate::activity::announce(cx);
-                },
             ))
             .when_some(crate::activity::current(cx), |d, game| {
                 d.child(caption(
-                    if p.share_activity {
+                    if share_activity {
                         trf!("Now: {}", "Agora: {}", game)
                     } else {
                         trf!("Now: {} (not shown)", "Agora: {} (não aparece)", game)
@@ -1049,7 +1074,7 @@ impl Settings {
                     t.text3,
                 ))
             })
-            .child(group(tr!("Overlay", "Sobreposição")))
+            .child(heading(tr!("Overlay", "Sobreposição")))
             .child(toggle_row(
                 "overlay",
                 tr!("Show who is in the call over games", "Mostrar quem está na call por cima dos jogos"),
@@ -1057,43 +1082,39 @@ impl Settings {
                     "A list in a corner of the screen you play on, lit while each person talks. Clicks go through it, and your screen share doesn't show it. Works over games in a window or borderless full screen, not exclusive full screen.",
                     "Uma lista num canto da tela em que você joga, acesa enquanto cada pessoa fala. Os cliques passam por ela, e seu compartilhamento de tela não a mostra. Funciona com jogos em janela ou em tela cheia sem bordas, não em tela cheia exclusiva."
                 ),
-                p.overlay_enabled,
+                flag!(overlay_enabled),
+                Some(crate::ui::game_overlay::sync),
                 t,
                 cx,
-                |cx| {
-                    set_prefs(cx, |p| p.overlay_enabled = !p.overlay_enabled);
-                    crate::ui::game_overlay::sync(cx);
-                },
             ))
-            .when(p.overlay_enabled, |d| {
-                d.child(row_field(
+            .when(overlay, |d| {
+                d.child(field(
                     tr!("Corner", "Canto"),
                     div().w(px(260.)).child(select(
                         "overlay-corner",
-                        corner,
-                        corners.iter().map(|(k, l)| (k.to_string(), l.to_string())).collect(),
+                        corner.as_str(),
+                        corners.iter().map(|(k, l)| (k.as_str().to_string(), l.to_string())).collect(),
+                        corners[0].1,
                         t,
                         cx,
                         |_, corner, cx| {
-                            set_prefs(cx, |p| p.overlay_corner = corner);
+                            set_prefs(cx, |p| p.overlay_corner = OverlayCorner::from(corner.as_str()));
                             crate::ui::game_overlay::sync(cx);
                         },
                     )),
+                    t,
                 ))
                 .child(toggle_row(
                     "overlay-speaking",
                     tr!("Only who is talking", "Só quem está falando"),
                     tr!("The list shows people only while they speak.", "A lista mostra as pessoas só enquanto elas falam."),
-                    p.overlay_only_speaking,
+                    flag!(overlay_only_speaking),
+                    Some(crate::ui::game_overlay::sync),
                     t,
                     cx,
-                    |cx| {
-                        set_prefs(cx, |p| p.overlay_only_speaking = !p.overlay_only_speaking);
-                        crate::ui::game_overlay::sync(cx);
-                    },
                 ))
             })
-            .child(group(tr!("Replays", "Clipes")))
+            .child(heading(tr!("Replays", "Clipes")))
             .child(toggle_row(
                 "replay",
                 tr!("Keep the last seconds of your screen share", "Guardar os últimos segundos do seu compartilhamento"),
@@ -1101,17 +1122,18 @@ impl Settings {
                     "While you share, what you send is also recorded by the graphics card, a few seconds at a time, the oldest thrown away. A hotkey saves it to Videos\\Ciranda, small enough to send in the chat.",
                     "Enquanto você compartilha, o que você envia também é gravado pela placa de vídeo, poucos segundos por vez, e o mais antigo é descartado. Um atalho salva em Vídeos\\Ciranda, pequeno o bastante para mandar no chat."
                 ),
-                p.replay_enabled,
+                flag!(replay_enabled),
+                None,
                 t,
                 cx,
-                |cx| set_prefs(cx, |p| p.replay_enabled = !p.replay_enabled),
             ))
-            .when(p.replay_enabled, |d| {
-                d.child(row_field(
+            .when(replay, |d| {
+                d.child(field(
                     tr!("Replay length", "Duração do clipe"),
-                    div().w(px(260.)).child(segmented("replay-length", lengths, p.replay_seconds, t, cx, |_, s, _, cx| {
+                    div().w(px(260.)).child(segmented("replay-length", lengths, replay_seconds, t, cx, |_, s, _, cx| {
                         set_prefs(cx, |p| p.replay_seconds = s)
                     })),
+                    t,
                 ))
                 .child(caption(
                     match &replay_keys {
@@ -1125,7 +1147,7 @@ impl Settings {
                     t.text3,
                 ))
             })
-            .child(group(tr!("Drawing", "Rabiscos")))
+            .child(heading(tr!("Drawing", "Rabiscos")))
             .child(toggle_row(
                 "ink",
                 tr!("Show others' drawings over your screen", "Mostrar os rabiscos dos outros na sua tela"),
@@ -1133,17 +1155,20 @@ impl Settings {
                     "People watching your share can draw on it; you see their strokes over what you share, and they fade after a few seconds. To draw on someone's share, turn on the pen on it.",
                     "Quem assiste seu compartilhamento pode rabiscar nele; você vê os traços por cima do que compartilha, e eles somem depois de alguns segundos. Para rabiscar na tela de alguém, ligue o lápis nela."
                 ),
-                p.ink_enabled,
+                flag!(ink_enabled),
+                None,
                 t,
                 cx,
-                |cx| set_prefs(cx, |p| p.ink_enabled = !p.ink_enabled),
             ))
             .into_any_element()
     }
 
     fn advanced_section(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let p = prefs(cx).clone();
-        let hw = p.hardware_encoding != "off";
+        let cache = prefs(cx).media_cache_mb;
+        let hardware = Flag {
+            get: |p| p.hardware_encoding != HardwareEncoding::Off,
+            set: |p, on| p.hardware_encoding = if on { HardwareEncoding::Auto } else { HardwareEncoding::Off },
+        };
         div()
             .flex()
             .flex_col()
@@ -1156,10 +1181,10 @@ impl Settings {
                         "Closing the window keeps Ciranda running by the clock, calls included. Quit from its icon there.",
                         "Fechar a janela deixa Ciranda rodando ao lado do relógio, inclusive em chamadas. Para fechar de vez, use o ícone ali."
                     ),
-                    p.close_to_tray,
+                    flag!(close_to_tray),
+                    None,
                     t,
                     cx,
-                    |cx| set_prefs(cx, |p| p.close_to_tray = !p.close_to_tray),
                 ))
             })
             .child(toggle_row(
@@ -1169,34 +1194,21 @@ impl Settings {
                     "Uses the GPU's video encoder for cameras and screens when it has one. Turn it off if shares stutter or fail.",
                     "Usa o codificador de vídeo da placa para câmeras e telas, quando ela tem um. Desligue se as transmissões travarem ou falharem."
                 ),
-                hw,
+                hardware,
+                Some(|cx| crate::media::rtc::set_hardware_encoding(prefs(cx).hardware_encoding != HardwareEncoding::Off)),
                 t,
                 cx,
-                |cx| {
-                    set_prefs(cx, |p| p.hardware_encoding = if p.hardware_encoding == "off" { "auto".into() } else { "off".into() });
-                    crate::media::rtc::set_hardware_encoding(prefs(cx).hardware_encoding != "off");
-                },
             ))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .child(label(tr!("Picture and file cache", "Cache de imagens e arquivos"), t))
-                            .child(mono(format!("{} MB", p.media_cache_mb), t.text2)),
-                    )
-                    .child(slider(
-                        "cache",
-                        Slider { value: (p.media_cache_mb as f32 - 64.) / (4096. - 64.), mark: None, color: t.accent },
-                        t,
-                        cx,
-                        |_, v, cx| set_prefs(cx, |p| p.media_cache_mb = (((64. + v * (4096. - 64.)) / 64.).round() as u64) * 64),
-                    ))
-                    .child(caption(
+                level_slider(
+                    "cache",
+                    tr!("Picture and file cache", "Cache de imagens e arquivos"),
+                    cache as f32,
+                    Range::new(64., 4096., 64., " MB"),
+                    t,
+                    |v, cx| set_prefs(cx, |p| p.media_cache_mb = v as u64),
+                )
+                .child(caption(
                         tr!(
                             "Avatars, emoji and attachments are kept on disk so they load once. Takes effect next time you connect.",
                             "Avatares, emojis e anexos ficam guardados no disco para carregar uma vez só. Vale a partir da próxima conexão."
@@ -1236,83 +1248,47 @@ impl Settings {
                     .child(div().max_w(px(300.)).truncate().child(mono(s.detail.clone(), t.text3))),
             );
         }
-        div()
-            .flex()
-            .flex_col()
+        let run = button(
+            "run-test",
+            if self.testing { tr!("Testing…", "Testando…") } else { tr!("Run the test", "Fazer o teste") },
+            Kind::Standard,
+            t,
+        )
+        .when(self.testing, inert)
+        .on_click(cx.listener(|s, _, _, cx| s.run_test(cx)));
+        card(t)
             .gap(px(10.))
             .p(px(14.))
-            .rounded(px(radius::CARD))
-            .bg(t.layer)
-            .border_1()
-            .border_color(t.stroke)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .gap(px(2.))
-                            .child(body(tr!("Test the connection", "Testar a conexão"), t.text))
-                            .child(caption(
-                                tr!(
-                                    "Walks the path a share takes with a tiny test stream, and says where it breaks if it does.",
-                                    "Manda um pequeno vídeo de teste pelo mesmo caminho de uma transmissão e mostra onde falha, se falhar."
-                                ),
-                                t.text2,
-                            )),
-                    )
-                    .child(
-                        button(
-                            "run-test",
-                            if self.testing { tr!("Testing…", "Testando…") } else { tr!("Run the test", "Fazer o teste") },
-                            Kind::Standard,
-                            t,
-                        )
-                        .when(self.testing, inert)
-                        .on_click(cx.listener(|s, _, _, cx| s.run_test(cx))),
+            .child(setting_row(
+                tr!("Test the connection", "Testar a conexão"),
+                Some(caption(
+                    tr!(
+                        "Walks the path a share takes with a tiny test stream, and says where it breaks if it does.",
+                        "Manda um pequeno vídeo de teste pelo mesmo caminho de uma transmissão e mostra onde falha, se falhar."
                     ),
-            )
+                    t.text2,
+                )),
+                run,
+                t,
+            ))
             .when(!self.test_steps.is_empty(), |d| d.child(steps))
-            .when_some(self.test_outcome.clone(), |d, o| {
-                let color = if o.ok { t.success } else { t.caution };
-                d.child(
-                    div()
-                        .px(px(12.))
-                        .py(px(10.))
-                        .rounded(px(radius::CONTROL))
-                        .bg(t.tint(color))
-                        .border_1()
-                        .border_color(color.opacity(0.4))
-                        .child(body(o.verdict, t.text)),
-                )
-            })
+            .when_some(self.test_outcome.clone(), |d, o| d.child(callout(if o.ok { t.success } else { t.caution }, None, o.verdict, t)))
             .into_any_element()
     }
 }
 
-fn row_field(name: &'static str, control: impl IntoElement) -> gpui::Div {
-    let t = current();
-    div().flex().flex_col().gap(px(6.)).child(label(name, &t)).child(control)
-}
-
-/// A switch with its title; what it does shows on hover.
+/// A switch with its title, a row of its own; what it does shows on hover.
 fn toggle_row(
     id: &'static str,
     title_text: &'static str,
     hint: &'static str,
-    on: bool,
+    flag: Flag,
+    then: Option<fn(&mut App)>,
     t: &Theme,
     cx: &mut Context<Settings>,
-    f: impl Fn(&mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
-    let hover = t.layer_hover;
-    div()
-        .id(id)
+    let ring = t.accent_text;
+    pressable(id, Some(t.layer_hover), t)
         .flex()
         .items_center()
         .gap(px(16.))
@@ -1322,200 +1298,107 @@ fn toggle_row(
         .bg(t.layer)
         .border_1()
         .border_color(t.stroke)
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover))
+        .focus_visible(move |s| s.border_color(ring))
         .tooltip(tip(hint, t))
         .child(div().flex_1().min_w(px(0.)).child(body(title_text, t.text)))
-        .child(switch(on, t))
+        .child(switch((flag.get)(prefs(cx)), t))
         .on_click(cx.listener(move |_, _, _, cx| {
-            f(cx);
+            set_prefs(cx, |p| (flag.set)(p, !(flag.get)(p)));
+            if let Some(then) = then {
+                then(cx);
+            }
             cx.notify();
         }))
 }
 
 /// Noise suppression off, the classic one or Ciranda's, in one row: Ciranda's wears the icon's
 /// colours.
-fn noise_row(p: &crate::core::settings::Settings, t: &Theme, cx: &mut Context<Settings>) -> gpui::Div {
-    let picked = match (p.noise_suppression, p.noise_suppressor.as_str()) {
-        (false, _) => "off",
-        (true, "classic") => "classic",
-        (true, _) => "neural",
+fn noise_row((on, kind): (bool, NoiseSuppressor), t: &Theme, cx: &mut Context<Settings>) -> gpui::Div {
+    let picked = match (on, kind) {
+        (false, _) => None,
+        (true, kind) => Some(kind),
     };
-    let choices = [
-        ("off", tr!("Off", "Desligada"), tr!("Everything the microphone hears is sent.", "Tudo o que o microfone capta é enviado.")),
-        (
-            "classic",
-            tr!("Traditional", "Tradicional"),
-            tr!("Steady noise like fans and hum; light on the processor.", "Ruídos constantes, como ventilador e zumbido; quase não pesa."),
-        ),
-        (
-            "neural",
-            "Ciranda",
-            tr!(
+    let (blue, violet): (gpui::Hsla, gpui::Hsla) = (gpui::rgb(0x5b8cff).into(), gpui::rgb(0xa07cff).into());
+    let choices = vec![
+        Segment::new(None, tr!("Off", "Desligada"))
+            .tip(tr!("Everything the microphone hears is sent.", "Tudo o que o microfone capta é enviado.")),
+        Segment::new(Some(NoiseSuppressor::Classic), tr!("Traditional", "Tradicional")).tip(tr!(
+            "Steady noise like fans and hum; light on the processor.",
+            "Ruídos constantes, como ventilador e zumbido; quase não pesa."
+        )),
+        Segment::new(Some(NoiseSuppressor::Neural), "Ciranda")
+            .tip(tr!(
                 "Keyboards, dogs and anything sudden too; adds 30 ms.",
                 "Teclado, cachorro e barulhos repentinos também; acrescenta 30 ms."
-            ),
-        ),
+            ))
+            .glyph("sparkles")
+            .colours(blue, violet),
     ];
-    let (blue, violet): (gpui::Hsla, gpui::Hsla) = (gpui::rgb(0x5b8cff).into(), gpui::rgb(0xa07cff).into());
-    let mut picker =
-        div().flex_none().flex().gap(px(2.)).p(px(3.)).rounded(px(radius::CONTROL)).bg(t.well).border_1().border_color(t.stroke);
-    for (i, (kind, name, hint)) in choices.into_iter().enumerate() {
-        let on = kind == picked;
-        let ciranda = kind == "neural";
-        let hover = t.text;
-        picker = picker.child(
-            div()
-                .id(("noise-kind", i))
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .h(px(28.))
-                .px(px(10.))
-                .rounded(px(radius::INNER))
-                .cursor_pointer()
-                .text_size(px(13.))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .tooltip(tip(hint, t))
-                .when(ciranda, |d| d.child(icon("sparkles", 13., if on { gpui::white() } else { violet })))
-                .when(on && ciranda, |d| {
-                    d.bg(gpui::linear_gradient(90., gpui::linear_color_stop(blue, 0.), gpui::linear_color_stop(violet, 1.)))
-                        .text_color(gpui::white())
-                })
-                .when(on && !ciranda, |d| d.bg(t.accent_soft).text_color(t.accent_text))
-                .when(!on && ciranda, |d| d.text_color(violet).hover(move |s| s.bg(violet.opacity(0.12))))
-                .when(!on && !ciranda, |d| d.text_color(t.text2).hover(move |s| s.text_color(hover)))
-                .child(name)
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    set_prefs(cx, |p| {
-                        p.noise_suppression = kind != "off";
-                        if kind != "off" {
-                            p.noise_suppressor = kind.into();
-                        }
-                    });
-                    apply_mic_prefs(cx);
-                    cx.notify();
-                })),
-        );
-    }
-    div()
-        .flex()
-        .items_center()
-        .gap(px(16.))
-        .px(px(14.))
-        .py(px(12.))
-        .rounded(px(radius::CARD))
-        .bg(t.layer)
-        .border_1()
-        .border_color(t.stroke)
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w(px(0.))
-                .gap(px(2.))
-                .child(body(tr!("Noise suppression", "Supressão de ruído"), t.text))
-                .child(caption(
-                    tr!("Takes the background noise out of your microphone.", "Tira o ruído de fundo do seu microfone."),
-                    t.text2,
-                )),
+    let picker = segmented("noise-kind", choices, picked, t, cx, |_, kind, _, cx| {
+        set_prefs(cx, |p| {
+            p.noise_suppression = kind.is_some();
+            if let Some(kind) = kind {
+                p.noise_suppressor = kind;
+            }
+        });
+        apply_mic_prefs(cx);
+        cx.notify();
+    })
+    .flex_none();
+    card(t).px(px(14.)).py(px(12.)).child(
+        setting_row(
+            tr!("Noise suppression", "Supressão de ruído"),
+            Some(caption(tr!("Takes the background noise out of your microphone.", "Tira o ruído de fundo do seu microfone."), t.text2)),
+            picker,
+            t,
         )
-        .child(picker)
+        .gap(px(16.)),
+    )
 }
 
-/// A field that shows the current choice and opens a menu of the others.
-pub fn select<V: 'static>(
-    id: &'static str,
-    current_label: String,
-    options: Vec<(String, String)>,
-    t: &Theme,
-    cx: &mut Context<V>,
-    on_pick: impl Fn(&mut V, String, &mut Context<V>) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    let on_pick = std::rc::Rc::new(on_pick);
-    let hover = t.control_hover;
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .h(px(38.))
-        .px(px(12.))
-        .rounded(px(radius::CONTROL))
-        .bg(t.control)
-        .border_1()
-        .border_color(t.stroke)
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover))
-        .child(div().flex_1().min_w(px(0.)).truncate().child(body(current_label.clone(), t.text)))
-        .child(icon("chevron-down", 14., t.text2))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |_, e: &MouseDownEvent, _, cx| {
-                cx.stop_propagation();
-                let me = cx.entity().downgrade();
-                let items = options
-                    .iter()
-                    .map(|(value, name)| {
-                        let (value, me, on_pick) = (value.clone(), me.clone(), on_pick.clone());
-                        let glyph = if *name == current_label { "check" } else { "blank" };
-                        MenuEntry::item(glyph, name.clone(), false, move |_, cx| {
-                            if let Some(me) = me.upgrade() {
-                                let v = value.clone();
-                                let f = on_pick.clone();
-                                me.update(cx, |this, cx| f(this, v, cx));
-                            }
-                        })
-                    })
-                    .collect();
-                let menu = cx.new(|_| Menu { items });
-                overlay::open_menu(menu, e.position, cx);
-            }),
-        )
+impl Settings {
+    /// A section's way in, down the rail.
+    fn nav(
+        &self,
+        section: Section,
+        me: &crate::core::types::User,
+        me_img: Option<std::sync::Arc<gpui::RenderImage>>,
+        t: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let on = self.section == section;
+        pressable(section.id(), (!on).then_some(t.layer_hover), t)
+            .relative()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .h(px(38.))
+            .px(px(12.))
+            .rounded(px(radius::CONTROL))
+            .when(on, |d| {
+                d.bg(t.layer_hover).child(div().absolute().left(px(0.)).top(px(11.)).w(px(3.)).h(px(16.)).rounded(px(2.)).bg(t.accent))
+            })
+            .child(match section.glyph() {
+                Some(g) => icon(g, 16., if on { t.text } else { t.text2 }),
+                None => avatar(me.name(), me_img, 18., None),
+            })
+            .child(
+                div()
+                    .text_size(px(text::NAME.0))
+                    .font_weight(if on { gpui::FontWeight::SEMIBOLD } else { gpui::FontWeight::NORMAL })
+                    .text_color(if on { t.text } else { t.text2 })
+                    .child(section.nav_label()),
+            )
+            .on_click(cx.listener(move |s, _, _, cx| s.enter(section, cx)))
+    }
 }
 
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = current();
         // Your own picture stands in for the profile's icon.
-        let me = self.session.read(cx).me.clone();
-        let me_img = self.session.update(cx, |s, cx| s.avatar(me.id, cx));
-        let nav = |id: &'static str,
-                   glyph: Option<&'static str>,
-                   text: &'static str,
-                   section: Section,
-                   this: &Settings,
-                   cx: &mut Context<Self>| {
-            let on = this.section == section;
-            let hover = t.layer_hover;
-            div()
-                .id(id)
-                .relative()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .h(px(38.))
-                .px(px(12.))
-                .rounded(px(radius::CONTROL))
-                .cursor_pointer()
-                .when(on, |d| {
-                    d.bg(t.layer_hover).child(div().absolute().left(px(0.)).top(px(11.)).w(px(3.)).h(px(16.)).rounded(px(2.)).bg(t.accent))
-                })
-                .when(!on, |d| d.hover(move |s| s.bg(hover)))
-                .child(match glyph {
-                    Some(g) => icon(g, 16., if on { t.text } else { t.text2 }),
-                    None => avatar(me.name(), me_img.clone(), 18., None),
-                })
-                .child(
-                    div()
-                        .text_size(px(13.5))
-                        .font_weight(if on { gpui::FontWeight::SEMIBOLD } else { gpui::FontWeight::NORMAL })
-                        .text_color(if on { t.text } else { t.text2 })
-                        .child(text),
-                )
-                .on_click(cx.listener(move |s, _, _, cx| s.enter(section, cx)))
-        };
+        let me = self.session.read(cx).me().clone();
+        let me_img = self.session.read(cx).avatar(me.id);
         let body_el = match self.section {
             Section::Profile => self.profile_section(&t, cx),
             Section::Voice => self.voice_section(&t, cx),
@@ -1527,53 +1410,32 @@ impl Render for Settings {
             Section::Privacy => self.privacy_section(&t, cx),
             Section::Advanced => self.advanced_section(&t, cx),
         };
-        let heading = match self.section {
-            Section::Profile => tr!("Your profile", "Seu perfil"),
-            Section::Voice => tr!("Voice and sound", "Voz e som"),
-            Section::Camera => tr!("Camera and background", "Câmera e fundo"),
-            Section::Appearance => tr!("Appearance and language", "Aparência e idioma"),
-            Section::Sounds => tr!("Sounds", "Sons"),
-            Section::Hotkeys => tr!("Hotkeys", "Atalhos globais"),
-            Section::InGame => tr!("Overlay, replays and drawing", "Sobreposição, clipes e rabiscos"),
-            Section::Privacy => tr!("Private messages", "Mensagens privadas"),
-            Section::Advanced => tr!("Advanced", "Avançado"),
-        };
-        // A fixed height, so the rail stays put while sections of different lengths come and go.
-        let max_h = (window.viewport_size().height * 0.88).min(px(700.));
+        let heading = self.section.heading();
+        let mut rail = div()
+            .w(px(210.))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .p(px(12.))
+            .bg(t.layer)
+            .border_r_1()
+            .border_color(t.stroke)
+            .child(div().px(px(10.)).pt(px(6.)).pb(px(12.)).child(title(tr!("Settings", "Configurações"), t.text)));
+        for section in Section::ALL {
+            rail = rail.child(self.nav(section, &me, me_img.clone(), &t, cx));
+            // Your profile apart from the computer's settings.
+            if section == Section::Profile {
+                rail = rail.child(div().mx(px(10.)).my(px(6.)).h(px(1.)).bg(t.stroke));
+            }
+        }
         dialog_card(&t, DIALOG_W)
             .track_focus(&self.focus)
-            .h(max_h)
+            .h(Settings::size(window).height)
             .flex_row()
-            .child(
-                div()
-                    .w(px(210.))
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .p(px(12.))
-                    .bg(t.layer)
-                    .border_r_1()
-                    .border_color(t.stroke)
-                    .child(div().px(px(10.)).pt(px(6.)).pb(px(12.)).child(title(tr!("Settings", "Configurações"), t.text)))
-                    .child(nav("nav-profile", None, tr!("Profile", "Perfil"), Section::Profile, self, cx))
-                    .child(div().mx(px(10.)).my(px(6.)).h(px(1.)).bg(t.stroke))
-                    .child(nav("nav-voice", Some("mic"), tr!("Voice and sound", "Voz e som"), Section::Voice, self, cx))
-                    .child(nav("nav-camera", Some("camera"), tr!("Camera", "Câmera"), Section::Camera, self, cx))
-                    .child(nav("nav-appearance", Some("palette"), tr!("Appearance", "Aparência"), Section::Appearance, self, cx))
-                    .child(nav("nav-sounds", Some("music"), tr!("Sounds", "Sons"), Section::Sounds, self, cx))
-                    .child(nav("nav-hotkeys", Some("keyboard"), tr!("Hotkeys", "Atalhos globais"), Section::Hotkeys, self, cx))
-                    .child(nav("nav-in-game", Some("layers"), tr!("In game", "Durante o jogo"), Section::InGame, self, cx))
-                    .child(nav("nav-privacy", Some("lock"), tr!("Privacy", "Privacidade"), Section::Privacy, self, cx))
-                    .child(nav("nav-advanced", Some("settings"), tr!("Advanced", "Avançado"), Section::Advanced, self, cx))
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .px(px(10.))
-                            .pb(px(6.))
-                            .child(caption(tr!("Changes apply right away.", "As mudanças valem na hora."), t.text3)),
-                    ),
-            )
+            .child(rail.child(div().flex_1()).child(
+                div().px(px(10.)).pb(px(6.)).child(caption(tr!("Changes apply right away.", "As mudanças valem na hora."), t.text3)),
+            ))
             .child(
                 div()
                     .flex_1()

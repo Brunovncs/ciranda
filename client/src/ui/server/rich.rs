@@ -8,16 +8,16 @@ use crate::emoji;
 use crate::markdown::{self, Block, Kind, Line, Span};
 use crate::session::{Picture, Session};
 use crate::theme::{MONO, Theme, px, radius};
-use crate::ui::overlay::Ask;
+use crate::ui::overlay::Prompt;
 use gpui::{
-    AnyElement, App, Context, ElementId, FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveElement, InteractiveText, IntoElement,
+    AnyElement, App, ElementId, FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveElement, InteractiveText, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, StrikethroughStyle, Styled, StyledText, UnderlineStyle, Window, div, img,
 };
 use std::ops::Range;
 
 /// What a body needs from the session to draw mentions and custom emoji.
 pub struct Lookup<'a> {
-    pub session: &'a mut Session,
+    pub session: &'a Session,
     pub me: UserId,
 }
 
@@ -46,15 +46,7 @@ impl Parsed {
     }
 }
 
-pub fn body(
-    id: impl Into<SharedString>,
-    parsed: &Parsed,
-    size: f32,
-    t: &Theme,
-    look: &mut Lookup,
-    select: Option<Select>,
-    cx: &mut Context<Session>,
-) -> AnyElement {
+pub fn body(id: impl Into<SharedString>, parsed: &Parsed, size: f32, t: &Theme, look: &Lookup, select: Option<Select>) -> AnyElement {
     let id: SharedString = id.into();
     let size = if parsed.big { size * 2.2 } else { size };
     let at = |block: usize, line: usize| select.map(|s| (s.sel.clone(), (s.order, block as u32, line as u32, 0)));
@@ -65,7 +57,7 @@ pub fn body(
             Block::Paragraph(lines) => {
                 let mut d = div().flex().flex_col();
                 for (li, line) in lines.iter().enumerate() {
-                    d = d.child(line_el(format!("{bid}.{li}"), line, size, t, look, at(bi, li), cx));
+                    d = d.child(line_el(format!("{bid}.{li}"), line, size, t, look, at(bi, li)));
                 }
                 d.into_any_element()
             }
@@ -79,13 +71,13 @@ pub fn body(
                     .text_size(px(s))
                     .line_height(px(s * 1.35))
                     .font_weight(FontWeight::BOLD)
-                    .child(line_el(format!("{bid}.0"), line, s, t, look, at(bi, 0), cx))
+                    .child(line_el(format!("{bid}.0"), line, s, t, look, at(bi, 0)))
                     .into_any_element()
             }
             Block::Quote(lines) => {
                 let mut d = div().flex().flex_col().pl(px(12.)).border_l_2().border_color(t.stroke_strong).text_color(t.text2);
                 for (li, line) in lines.iter().enumerate() {
-                    d = d.child(line_el(format!("{bid}.{li}"), line, size, t, look, at(bi, li), cx));
+                    d = d.child(line_el(format!("{bid}.{li}"), line, size, t, look, at(bi, li)));
                 }
                 d.into_any_element()
             }
@@ -93,7 +85,7 @@ pub fn body(
                 let mut d = div().flex().flex_col().gap(px(2.));
                 for (li, item) in items.iter().enumerate() {
                     let mark = if *ordered { format!("{}.", li + 1) } else { "•".into() };
-                    let text = line_el(format!("{bid}.{li}"), item, size, t, look, at(bi, li), cx);
+                    let text = line_el(format!("{bid}.{li}"), item, size, t, look, at(bi, li));
                     d = d.child(
                         div()
                             .flex()
@@ -132,12 +124,11 @@ fn line_el(
     line: &Line,
     size: f32,
     t: &Theme,
-    look: &mut Lookup,
+    look: &Lookup,
     at: Option<(Selection, super::select::Key)>,
-    cx: &mut Context<Session>,
 ) -> AnyElement {
     let id: SharedString = id.into();
-    let pieces = pieces(line, t, look, cx);
+    let pieces = pieces(line, t, look);
     if pieces.is_empty() {
         return div().h(px(size * 1.45)).into_any_element();
     }
@@ -201,19 +192,12 @@ fn open_link(label: &str, url: &str, window: &mut Window, cx: &mut App) {
         return;
     };
     let url = url.to_string();
-    Ask::open(
-        tr!("Open this link?", "Abrir este link?"),
-        Some(trf!("It reads {} but goes to {}:\n{}", "O texto diz {} mas o link vai para {}:\n{}", label.trim(), host, url)),
-        tr!("Open", "Abrir"),
-        false,
-        Vec::new(),
-        window,
-        cx,
-        move |_, _, cx| {
+    Prompt::new(tr!("Open this link?", "Abrir este link?"), tr!("Open", "Abrir"))
+        .text(trf!("It reads {} but goes to {}:\n{}", "O texto diz {} mas o link vai para {}:\n{}", label.trim(), host, url))
+        .open(window, cx, move |_, _, cx| {
             cx.open_url(&url);
             None
-        },
-    );
+        });
 }
 
 /// Where a link really goes, when its text reads like an address somewhere else: a sender picks
@@ -255,7 +239,7 @@ fn style_of(span: &Span) -> HighlightStyle {
     }
 }
 
-fn pieces(line: &Line, t: &Theme, look: &mut Lookup, cx: &mut Context<Session>) -> Vec<Piece> {
+fn pieces(line: &Line, t: &Theme, look: &Lookup) -> Vec<Piece> {
     let mut out = Vec::new();
     let mut text = String::new();
     let mut highlights = Vec::new();
@@ -297,7 +281,7 @@ fn pieces(line: &Line, t: &Theme, look: &mut Lookup, cx: &mut Context<Session>) 
             Kind::Shortcode { name, raw } => {
                 if let Some(custom) = look.session.emoji(name).cloned() {
                     flush(&mut out, &mut text, &mut highlights, &mut mono, &mut links);
-                    let pic = match look.session.picture(&custom.hash, cx) {
+                    let pic = match look.session.picture(&custom.hash) {
                         Picture::Ready(img) => Some(img),
                         _ => None,
                     };
@@ -309,7 +293,7 @@ fn pieces(line: &Line, t: &Theme, look: &mut Lookup, cx: &mut Context<Session>) 
                 }
             }
             Kind::Mention { name, raw } => {
-                let me = look.session.users.get(&look.me).map(|u| u.nickname.clone()).unwrap_or_default();
+                let me = look.session.users().get(&look.me).map(|u| u.nickname.clone()).unwrap_or_default();
                 let (shown, mine) = if crate::markdown::calls_everyone(name) {
                     (Some(raw.to_lowercase()), true)
                 } else {

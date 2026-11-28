@@ -6,8 +6,8 @@ use crate::media::camera::{self, Capture};
 use crate::media::video::{Tile, TileKind};
 use crate::media::voice::Voice;
 use crate::prefs::{prefs, set_prefs};
-use crate::theme::{Theme, current, px, radius};
-use crate::ui::overlay::{self, Dismiss, dialog_card};
+use crate::theme::{Theme, current, px, radius, text};
+use crate::ui::overlay::{self, Dismiss, dialog_card, select};
 use crate::widgets::*;
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -177,11 +177,19 @@ pub fn backgrounds<V: 'static>(
     }
     let (w, h, glyph) = if compact { (72., 41., 17.) } else { (104., 58., 20.) };
     let tile = |id: gpui::ElementId, name: SharedString, face: Div, on: bool| {
-        let d = div().id(id).w(px(w)).flex().flex_col().gap(px(4.)).cursor_pointer().child(face.h(px(h)).rounded(px(radius::CONTROL)));
+        let ring = t.accent_text;
+        let d = pressable(id, None, t)
+            .w(px(w))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .rounded(px(radius::CONTROL))
+            .focus_visible(move |s| s.bg(ring.opacity(0.16)))
+            .child(face.h(px(h)).rounded(px(radius::CONTROL)));
         if compact {
             d.tooltip(tip(name, t))
         } else {
-            d.child(div().text_center().truncate().text_size(px(12.)).text_color(if on { t.text } else { t.text2 }).child(name))
+            d.child(div().text_center().truncate().text_size(px(text::CAPTION.0)).text_color(if on { t.text } else { t.text2 }).child(name))
         }
     };
     let mut grid = div().flex().flex_wrap().gap(px(8.));
@@ -334,15 +342,8 @@ impl Render for CameraDialog {
         let preview_h = (room - 350.).clamp(180., 380.);
         let cameras = self.cameras.clone().unwrap_or_default();
         let none = self.cameras.as_ref().is_some_and(|c| c.is_empty());
-        let picked_name = cameras
-            .iter()
-            .find(|d| d.id == self.device)
-            .or_else(|| cameras.first())
-            .map(|d| d.name.clone())
-            .unwrap_or_else(|| if none { tr!("No camera found", "Nenhuma câmera encontrada") } else { "…" }.into());
+        let picked = cameras.iter().find(|d| d.id == self.device).or_else(|| cameras.first()).map(|d| d.id.clone()).unwrap_or_default();
         let options: Vec<(String, String)> = cameras.iter().map(|d| (d.id.clone(), d.name.clone())).collect();
-        let field =
-            |name: &'static str, control: gpui::AnyElement| div().flex().flex_col().gap(px(6.)).child(label(name, &t)).child(control);
         let width = 600.;
         dialog_card(&t, width)
             .track_focus(&self.focus)
@@ -361,14 +362,21 @@ impl Render for CameraDialog {
                     .child(self.preview.fitted(width - 44., preview_h, &t, cx))
                     .child(field(
                         tr!("Camera", "Câmera"),
-                        crate::ui::settings::select("camera-pick", picked_name, options, &t, cx, |d: &mut Self, id, cx| {
-                            d.set_device(id, cx)
-                        })
-                        .into_any_element(),
+                        select(
+                            "camera-pick",
+                            &picked,
+                            options,
+                            if none { tr!("No camera found", "Nenhuma câmera encontrada") } else { "…" },
+                            &t,
+                            cx,
+                            |d: &mut Self, id, cx| d.set_device(id, cx),
+                        ),
+                        &t,
                     ))
                     .child(field(
                         tr!("Background", "Fundo"),
-                        backgrounds(&self.background, true, &t, cx, |d: &mut Self, bg, cx| d.set_background(bg, cx)).into_any_element(),
+                        backgrounds(&self.background, true, &t, cx, |d: &mut Self, bg, cx| d.set_background(bg, cx)),
+                        &t,
                     )),
             )
             .child(

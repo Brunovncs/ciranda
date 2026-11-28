@@ -12,6 +12,7 @@ use gpui::{
     InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement, Styled,
     WeakEntity, Window, anchored, deferred, div,
 };
+use std::any::Any;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -27,8 +28,9 @@ enum Layer {
     /// `dismiss` tells the dialog it was closed from outside (Escape, a click on the scrim), as
     /// if it had closed itself, so what it stands for ends too: a call stops ringing.
     /// `focus` is held by the dialog's frame: Tab goes round the controls inside it, never to the
-    /// window behind the scrim.
-    Dialog { view: AnyView, dismiss: Rc<dyn Fn(&mut App)>, focus: FocusHandle },
+    /// window behind the scrim. A dialog with a `size` of its own is drawn cached at that size, so
+    /// the window animating behind it does not draw it again.
+    Dialog { view: AnyView, dismiss: Rc<dyn Fn(&mut App)>, focus: FocusHandle, size: Option<DialogSize> },
     Menu {
         at: Point<Pixels>,
         anchor: gpui::Anchor,
@@ -220,6 +222,9 @@ pub fn walk_within(frame: &FocusHandle, step: Step, window: &mut Window, cx: &mu
     items[to].focus(window, cx);
 }
 
+/// The size a dialog is drawn at, for the window it is in.
+pub type DialogSize = fn(&Window) -> gpui::Size<Pixels>;
+
 pub struct RootHandle(pub WeakEntity<Root>);
 
 impl Global for RootHandle {}
@@ -236,6 +241,26 @@ pub fn toast(text: impl Into<SharedString>, cx: &mut App) {
 
 /// Shows a dialog over everything. It closes on Escape, a click on the scrim, or `Dismiss`.
 pub fn open_dialog<V: Render + EventEmitter<Dismiss> + Focusable>(view: Entity<V>, window: &mut Window, cx: &mut App) {
+    show_dialog(view, None, window, cx);
+}
+
+/// A dialog that is always `size` big, drawn cached: only what it shows changing draws it again,
+/// so it must be told of every change from outside it (observe what it reads).
+pub fn open_fixed_dialog<V: Render + EventEmitter<Dismiss> + Focusable>(
+    view: Entity<V>,
+    size: DialogSize,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    show_dialog(view, Some(size), window, cx);
+}
+
+fn show_dialog<V: Render + EventEmitter<Dismiss> + Focusable>(
+    view: Entity<V>,
+    size: Option<DialogSize>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     view.focus_handle(cx).focus(window, cx);
     let any: AnyView = view.clone().into();
     let weak = view.downgrade();
@@ -246,7 +271,7 @@ pub fn open_dialog<V: Render + EventEmitter<Dismiss> + Focusable>(view: Entity<V
     });
     with_root(cx, move |root, cx| {
         close_on_dismiss(&view, cx);
-        root.overlay.layers.push(Layer::Dialog { view: any, dismiss, focus: cx.focus_handle() });
+        root.overlay.layers.push(Layer::Dialog { view: any, dismiss, focus: cx.focus_handle(), size });
         cx.notify();
     });
 }
@@ -284,12 +309,12 @@ fn show_menu<V: Render + EventEmitter<Dismiss>>(view: Entity<V>, at: Point<Pixel
 }
 
 impl Root {
-    pub fn render_overlay(&mut self, t: &Theme, cx: &mut Context<Root>) -> Vec<AnyElement> {
+    pub fn render_overlay(&mut self, t: &Theme, window: &Window, cx: &mut Context<Root>) -> Vec<AnyElement> {
         let mut out = self.render_leaving(t, cx);
         let top = self.overlay.layers.len();
         for (i, layer) in self.overlay.layers.iter().enumerate() {
             match layer {
-                Layer::Dialog { view, focus, .. } => out.push(
+                Layer::Dialog { view, focus, size, .. } => out.push(
                     div()
                         .id(("scrim", view.entity_id()))
                         .absolute()
@@ -315,7 +340,14 @@ impl Root {
                                 .track_focus(focus)
                                 .max_h_full()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .child(view.clone())
+                                .child(match size {
+                                    Some(size) => {
+                                        let s = size(window);
+                                        let frame = gpui::StyleRefinement::default().w(s.width).max_w_full().h(s.height);
+                                        view.clone().cached(frame).into_any_element()
+                                    }
+                                    None => view.clone().into_any_element(),
+                                })
                                 // It settles in rather than appears: a short rise and fade.
                                 .with_animation(
                                     ("dialog-in", view.entity_id()),
@@ -470,17 +502,7 @@ pub fn dialog_card(t: &Theme, width: f32) -> gpui::Div {
 
 /// A menu's surface.
 pub fn menu_card(t: &Theme) -> gpui::Div {
-    div()
-        .min_w(px(200.))
-        .max_w(px(320.))
-        .flex()
-        .flex_col()
-        .p(px(5.))
-        .rounded(px(radius::CONTROL + 2.))
-        .bg(t.popover)
-        .border_1()
-        .border_color(t.stroke_strong)
-        .shadow_lg()
+    popover(t).min_w(px(200.)).max_w(px(320.)).flex().flex_col().p(px(5.))
 }
 
 pub fn menu_item(
@@ -494,25 +516,161 @@ pub fn menu_item(
     let hover = if danger { t.tint(t.critical) } else { t.layer_hover };
     // Under the keyboard the row fills as it does under the pointer, and a little more.
     let focus = if danger { t.critical.opacity(0.22) } else { t.layer_hover };
-    div()
-        .id(id.into())
+    pressable(id, Some(hover), t)
         .flex()
         .items_center()
         .gap(px(10.))
         .h(px(32.))
         .px(px(10.))
         .rounded(px(radius::INNER))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover))
-        .tab_index(0)
         .focus_visible(move |s| s.bg(focus))
-        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .when_some(glyph, |d, g| d.child(icon(g, 15., if danger { t.critical } else { t.text2 })))
         .child(body(text, color))
 }
 
 pub fn menu_rule(t: &Theme) -> gpui::Div {
     div().my(px(4.)).mx(px(6.)).h(px(1.)).bg(t.stroke)
+}
+
+// A simple menu of actions.
+
+type Action = Rc<dyn Fn(&mut Window, &mut App)>;
+type Custom = Box<dyn Fn(&Theme, &mut Window, &mut App) -> AnyElement>;
+
+enum Entry {
+    Item {
+        glyph: &'static str,
+        text: SharedString,
+        danger: bool,
+        action: Action,
+    },
+    Rule,
+    /// Drawn instead of an item: anything, a volume slider say.
+    Custom(Custom),
+}
+
+pub struct MenuEntry(Entry);
+
+impl MenuEntry {
+    pub fn item(glyph: &'static str, text: impl Into<SharedString>, action: impl Fn(&mut Window, &mut App) + 'static) -> MenuEntry {
+        MenuEntry(Entry::Item { glyph, text: text.into(), danger: false, action: Rc::new(action) })
+    }
+
+    /// An item that removes or ends something, in the critical colour.
+    pub fn danger(glyph: &'static str, text: impl Into<SharedString>, action: impl Fn(&mut Window, &mut App) + 'static) -> MenuEntry {
+        MenuEntry(Entry::Item { glyph, text: text.into(), danger: true, action: Rc::new(action) })
+    }
+
+    /// In the critical colour when `on`: for an item that ends something only one way round
+    /// (muting, not unmuting).
+    pub fn danger_if(mut self, on: bool) -> MenuEntry {
+        if let Entry::Item { danger, .. } = &mut self.0 {
+            *danger = on;
+        }
+        self
+    }
+
+    pub fn rule() -> MenuEntry {
+        MenuEntry(Entry::Rule)
+    }
+
+    pub fn custom(f: impl Fn(&Theme, &mut Window, &mut App) -> AnyElement + 'static) -> MenuEntry {
+        MenuEntry(Entry::Custom(Box::new(f)))
+    }
+}
+
+pub struct Menu {
+    pub items: Vec<MenuEntry>,
+}
+
+impl EventEmitter<Dismiss> for Menu {}
+
+impl Render for Menu {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = current();
+        let mut card = menu_card(&t);
+        for (i, e) in self.items.iter().enumerate() {
+            card = card.child(match &e.0 {
+                Entry::Custom(custom) => custom(&t, window, cx),
+                Entry::Item { glyph, text, danger, action } => {
+                    let action = action.clone();
+                    menu_item(("menu-item", i), Some(*glyph), text.clone(), *danger, &t)
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            cx.emit(Dismiss);
+                            action(window, cx);
+                        }))
+                        .into_any_element()
+                }
+                Entry::Rule => menu_rule(&t).into_any_element(),
+            });
+        }
+        card
+    }
+}
+
+/// A field that shows the option picked and opens a menu of them all, the picked one ticked.
+/// `options` are (value, what it reads as); `none` shows when no option has the value `picked`.
+pub fn select<V: 'static>(
+    id: &'static str,
+    picked: &str,
+    options: Vec<(String, String)>,
+    none: impl Into<SharedString>,
+    t: &Theme,
+    cx: &mut Context<V>,
+    on_pick: impl Fn(&mut V, String, &mut Context<V>) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let shown: SharedString = options.iter().find(|(v, _)| v == picked).map(|(_, name)| name.clone().into()).unwrap_or_else(|| none.into());
+    let picked = picked.to_string();
+    let on_pick = Rc::new(on_pick);
+    let open = Rc::new(move |at: Point<Pixels>, cx: &mut Context<V>| {
+        let me = cx.entity().downgrade();
+        let on_pick = on_pick.clone();
+        let items = options
+            .iter()
+            .map(|(value, name)| {
+                let (value, me, on_pick) = (value.clone(), me.clone(), on_pick.clone());
+                let glyph = if value == picked { "check" } else { "blank" };
+                MenuEntry::item(glyph, name.clone(), move |_, cx| {
+                    if let Some(me) = me.upgrade() {
+                        let v = value.clone();
+                        me.update(cx, |this, cx| on_pick(this, v, cx));
+                    }
+                })
+            })
+            .collect();
+        let menu = cx.new(|_| Menu { items });
+        open_menu(menu, at, cx);
+    });
+    let on_pick_mouse = open.clone();
+    pressable(id, Some(t.control_hover), t)
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .h(px(38.))
+        .px(px(12.))
+        .rounded(px(radius::CONTROL))
+        .bg(t.control)
+        .border_1()
+        .border_color(t.stroke)
+        .focus_visible({
+            let ring = t.accent_text;
+            move |s| s.border_color(ring)
+        })
+        .child(div().flex_1().min_w(px(0.)).truncate().child(body(shown, t.text)))
+        .child(icon("chevron-down", 14., t.text2))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |_, e: &gpui::MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                on_pick_mouse(e.position, cx);
+            }),
+        )
+        // From the keyboard, under the field.
+        .on_click(cx.listener(move |_, e: &gpui::ClickEvent, _, cx| {
+            if e.is_keyboard() {
+                open(e.position(), cx);
+            }
+        }))
 }
 
 // The general-purpose prompt: a title, some text, a few fields, OK and Cancel.
@@ -526,9 +684,10 @@ pub enum Field {
         multiline: bool,
         max: usize,
     },
+    /// One of a few options, each a value of the caller's own type; `Field::choice` makes one.
     Choice {
         label: &'static str,
-        options: Vec<(String, String)>,
+        options: Vec<(Rc<dyn Any>, SharedString)>,
         picked: usize,
     },
     /// A one-line field that may be left empty.
@@ -538,14 +697,92 @@ pub enum Field {
         placeholder: &'static str,
         max: usize,
     },
-    /// A checkbox; its value is "1" when ticked and empty when not.
     Check {
         label: &'static str,
         on: bool,
     },
 }
 
-type OnOk = Rc<dyn Fn(Vec<String>, &mut Window, &mut App) -> Option<String>>;
+impl Field {
+    /// A choice between `options`, (value, what it reads as), the first one picked; its answer is
+    /// read back with `Answers::choice`.
+    pub fn choice<T: Copy + 'static>(label: &'static str, options: Vec<(T, &'static str)>) -> Field {
+        let options = options.into_iter().map(|(v, name)| (Rc::new(v) as Rc<dyn Any>, SharedString::from(name))).collect();
+        Field::Choice { label, options, picked: 0 }
+    }
+}
+
+/// What one field held when the dialog was confirmed.
+enum Answer {
+    Text(String),
+    Choice(Option<Rc<dyn Any>>),
+    Check(bool),
+}
+
+/// What the fields held when OK was pressed, each read by its place among the fields given.
+pub struct Answers(Vec<Answer>);
+
+impl Answers {
+    /// A text field's text as typed; empty for a field of another kind.
+    pub fn text(&self, i: usize) -> &str {
+        match self.0.get(i) {
+            Some(Answer::Text(s)) => s,
+            _ => "",
+        }
+    }
+
+    /// The value of the option picked in the choice at `i`, if that is a choice between `T`s.
+    pub fn choice<T: Copy + 'static>(&self, i: usize) -> Option<T> {
+        match self.0.get(i) {
+            Some(Answer::Choice(Some(v))) => v.downcast_ref::<T>().copied(),
+            _ => None,
+        }
+    }
+
+    /// Whether the checkbox at `i` is ticked.
+    pub fn checked(&self, i: usize) -> bool {
+        matches!(self.0.get(i), Some(Answer::Check(true)))
+    }
+}
+
+type OnOk = Rc<dyn Fn(&Answers, &mut Window, &mut App) -> Option<String>>;
+
+/// A question for the general-purpose prompt: its title, the word on its OK button, and what
+/// goes between them.
+pub struct Prompt {
+    title: SharedString,
+    text: Option<SharedString>,
+    ok: SharedString,
+    danger: bool,
+    fields: Vec<Field>,
+}
+
+impl Prompt {
+    pub fn new(title: impl Into<SharedString>, ok: impl Into<SharedString>) -> Prompt {
+        Prompt { title: title.into(), text: None, ok: ok.into(), danger: false, fields: Vec::new() }
+    }
+
+    /// A paragraph under the title.
+    pub fn text(self, text: impl Into<SharedString>) -> Prompt {
+        Prompt { text: Some(text.into()), ..self }
+    }
+
+    /// OK in the critical colour: for a question whose yes removes or ends something.
+    pub fn danger(self) -> Prompt {
+        Prompt { danger: true, ..self }
+    }
+
+    pub fn field(mut self, field: Field) -> Prompt {
+        self.fields.push(field);
+        self
+    }
+
+    /// Opens it. `on_ok` gets what the fields hold; returning `Some(error)` keeps the dialog open
+    /// with that message.
+    pub fn open(self, window: &mut Window, cx: &mut App, on_ok: impl Fn(&Answers, &mut Window, &mut App) -> Option<String> + 'static) {
+        Ask::open(self, window, cx, Rc::new(on_ok));
+    }
+}
 
 pub struct Ask {
     focus: FocusHandle,
@@ -560,7 +797,7 @@ pub struct Ask {
 
 enum AskField {
     Text { label: &'static str, field: Entity<TextField>, required: bool },
-    Choice { label: &'static str, options: Vec<(String, String)>, picked: usize },
+    Choice { label: &'static str, options: Vec<(Rc<dyn Any>, SharedString)>, picked: usize },
     Check { label: &'static str, on: bool },
 }
 
@@ -579,20 +816,8 @@ impl Focusable for Ask {
 }
 
 impl Ask {
-    /// `on_ok` gets the fields' values in order; returning `Some(error)` keeps the dialog open
-    /// with that message.
-    #[allow(clippy::too_many_arguments)]
-    pub fn open(
-        title: impl Into<SharedString>,
-        text: Option<String>,
-        ok: impl Into<SharedString>,
-        danger: bool,
-        fields: Vec<Field>,
-        window: &mut Window,
-        cx: &mut App,
-        on_ok: impl Fn(Vec<String>, &mut Window, &mut App) -> Option<String> + 'static,
-    ) {
-        let (title, ok) = (title.into(), ok.into());
+    fn open(prompt: Prompt, window: &mut Window, cx: &mut App, on_ok: OnOk) {
+        let Prompt { title, text, ok, danger, fields } = prompt;
         let view = cx.new(|cx: &mut Context<Ask>| {
             let fields = fields
                 .into_iter()
@@ -636,7 +861,7 @@ impl Ask {
                     }
                 })
                 .collect();
-            Ask { focus: cx.focus_handle(), title, text: text.map(Into::into), ok, danger, fields, error: None, on_ok: Rc::new(on_ok) }
+            Ask { focus: cx.focus_handle(), title, text, ok, danger, fields, error: None, on_ok }
         });
         open_dialog(view, window, cx);
     }
@@ -650,27 +875,32 @@ impl Ask {
         cx: &mut App,
         on_ok: impl Fn(&mut Window, &mut App) + 'static,
     ) {
-        Ask::open(title, Some(text.into()), ok, true, Vec::new(), window, cx, move |_, w, cx| {
+        Prompt::new(title, ok).text(Into::<String>::into(text)).danger().open(window, cx, move |_, w, cx| {
             on_ok(w, cx);
             None
         });
     }
 
-    fn values(&self, cx: &App) -> Vec<String> {
-        self.fields
-            .iter()
-            .map(|f| match f {
-                AskField::Text { field, .. } => field.read(cx).text(),
-                AskField::Choice { options, picked, .. } => options.get(*picked).map(|o| o.0.clone()).unwrap_or_default(),
-                AskField::Check { on, .. } => if *on { "1" } else { "" }.into(),
-            })
-            .collect()
+    fn answers(&self, cx: &App) -> Answers {
+        Answers(
+            self.fields
+                .iter()
+                .map(|f| match f {
+                    AskField::Text { field, .. } => Answer::Text(field.read(cx).text()),
+                    AskField::Choice { options, picked, .. } => Answer::Choice(options.get(*picked).map(|o| o.0.clone())),
+                    AskField::Check { on, .. } => Answer::Check(*on),
+                })
+                .collect(),
+        )
     }
 
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let values = self.values(cx);
-        let missing =
-            self.fields.iter().zip(&values).any(|(f, v)| matches!(f, AskField::Text { required: true, .. }) && v.trim().is_empty());
+        let answers = self.answers(cx);
+        let missing = self
+            .fields
+            .iter()
+            .zip(&answers.0)
+            .any(|(f, a)| matches!((f, a), (AskField::Text { required: true, .. }, Answer::Text(v)) if v.trim().is_empty()));
         let single_field_required = self.fields.len() == 1 && missing;
         if single_field_required {
             self.error = Some(tr!("This can't be empty.", "Isso não pode ficar vazio.").into());
@@ -678,7 +908,7 @@ impl Ask {
             return;
         }
         let on_ok = self.on_ok.clone();
-        match on_ok(values, window, cx) {
+        match on_ok(&answers, window, cx) {
             Some(err) => {
                 self.error = Some(err);
                 cx.notify();
@@ -697,34 +927,30 @@ impl Render for Ask {
         }
         for (i, f) in self.fields.iter().enumerate() {
             content = content.child(match f {
-                AskField::Text { label: l, field, .. } => div().flex().flex_col().gap(px(6.)).child(label(*l, &t)).child(field.clone()),
+                AskField::Text { label: l, field: f, .. } => field(*l, f.clone(), &t),
                 AskField::Choice { label: l, options, picked } => {
-                    let choices: Vec<(usize, SharedString)> = options.iter().enumerate().map(|(i, o)| (i, o.1.clone().into())).collect();
+                    let choices: Vec<(usize, SharedString)> = options.iter().enumerate().map(|(i, o)| (i, o.1.clone())).collect();
                     let id: &'static str = ["ask-choice-0", "ask-choice-1", "ask-choice-2", "ask-choice-3"][i.min(3)];
-                    div().flex().flex_col().gap(px(6.)).child(label(*l, &t)).child(segmented(
-                        id,
-                        choices,
-                        *picked,
-                        &t,
-                        cx,
-                        move |this: &mut Ask, v, _, cx| {
+                    field(
+                        *l,
+                        segmented(id, choices, *picked, &t, cx, move |this: &mut Ask, v, _, cx| {
                             if let Some(AskField::Choice { picked, .. }) = this.fields.get_mut(i) {
                                 *picked = v;
                             }
                             cx.notify();
-                        },
-                    ))
+                        }),
+                        &t,
+                    )
                 }
                 AskField::Check { label: l, on } => {
                     let id: &'static str = ["ask-check-0", "ask-check-1", "ask-check-2", "ask-check-3"][i.min(3)];
                     let on = *on;
                     div().child(
-                        div()
-                            .id(id)
+                        pressable(id, None, &t)
                             .flex()
                             .items_center()
                             .gap(px(10.))
-                            .cursor_pointer()
+                            .rounded(px(radius::INNER))
                             .child(checkbox(on, &t))
                             .child(body(*l, t.text2))
                             .on_click(cx.listener(move |this: &mut Ask, _, _, cx| {
@@ -759,5 +985,30 @@ impl Render for Ask {
                         .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx))),
                 ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answers_are_read_back_as_what_was_asked() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Kind {
+            Text,
+            Voice,
+        }
+        let Field::Choice { options, .. } = Field::choice("Kind", vec![(Kind::Text, "Text"), (Kind::Voice, "Voice")]) else {
+            panic!("a choice")
+        };
+        let picked = options[1].0.clone();
+        let a = Answers(vec![Answer::Text(" general ".into()), Answer::Choice(Some(picked)), Answer::Check(true)]);
+        assert_eq!(a.text(0), " general ");
+        assert_eq!(a.choice::<Kind>(1), Some(Kind::Voice));
+        assert_eq!(a.choice::<u8>(1), None, "a choice of something else reads as none");
+        assert!(a.checked(2));
+        assert_eq!(a.text(1), "", "a field of another kind has no text");
+        assert!(!a.checked(5));
     }
 }

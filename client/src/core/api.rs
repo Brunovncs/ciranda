@@ -28,17 +28,20 @@ impl std::fmt::Display for ApiError {
 impl std::error::Error for ApiError {}
 
 impl ApiError {
+    /// A failure with no reply from the server behind it: this client's own, or the network's.
+    pub fn local(code: ErrorCode, message: impl Into<String>) -> ApiError {
+        ApiError { status: 0, code, message: message.into(), body: Value::Null }
+    }
+
     fn unreachable(base: &str) -> ApiError {
-        ApiError {
-            status: 0,
-            code: ErrorCode::Unreachable,
-            message: trf!(
+        ApiError::local(
+            ErrorCode::Unreachable,
+            trf!(
                 "Can't reach {}. Check the address and that the server is running.",
                 "Não foi possível acessar {}. Confira o endereço e se o servidor está rodando.",
                 base
             ),
-            body: Value::Null,
-        }
+        )
     }
 }
 
@@ -228,16 +231,22 @@ impl Api {
     }
 
     async fn send<T: DeserializeOwned>(&self, rb: reqwest::RequestBuilder, timeout: Duration) -> Result<T> {
-        let base = self.base();
-        let res = self.authed(rb).timeout(timeout).send().await.map_err(|_| ApiError::unreachable(&base))?;
+        let res = self.authed(rb).timeout(timeout).send().await.map_err(|_| ApiError::unreachable(&self.base()))?;
         let status = res.status().as_u16();
-        let body: Value = res.json().await.unwrap_or(Value::Null);
+        let bytes = res.bytes().await.unwrap_or_default();
+        // A body that is not JSON at all reads as null, which a reply nobody looks into takes.
+        let body = || serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
         if !(200..300).contains(&status) {
+            let body = body();
             let code = body.get("error").and_then(Value::as_str).map(ErrorCode::parse).unwrap_or(ErrorCode::Unknown);
             let message = message_for(code, status, &body);
             return Err(ApiError { status, code, message, body });
         }
-        serde_json::from_value(body.clone()).map_err(|e| ApiError {
+        if let Ok(reply) = serde_json::from_slice(&bytes) {
+            return Ok(reply);
+        }
+        let body = body();
+        T::deserialize(&body).map_err(|e| ApiError {
             status,
             code: ErrorCode::BadReply,
             message: trf!(
@@ -538,16 +547,19 @@ impl Api {
     }
 
     pub async fn send_dm(&self, id: ConversationId, sealed: &Sealed, attachment: Option<&str>) -> Result<SealedMessage> {
-        let body = json!({
-            "sealed": sealed.text, "senderKey": sealed.sender_key, "recipientKey": sealed.recipient_key,
-            "attachmentHash": attachment,
-        });
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Body<'a> {
+            #[serde(flatten)]
+            sealed: &'a Sealed,
+            attachment_hash: Option<&'a str>,
+        }
+        let body = Body { sealed, attachment_hash: attachment };
         Ok(self.post::<SealedReply>(&format!("/api/dms/{id}/messages"), body).await?.message)
     }
 
     pub async fn edit_dm(&self, message: MessageId, sealed: &Sealed) -> Result<SealedMessage> {
-        let body = json!({ "sealed": sealed.text, "senderKey": sealed.sender_key, "recipientKey": sealed.recipient_key });
-        Ok(self.post::<SealedReply>(&format!("/api/dm-messages/{message}/edit"), body).await?.message)
+        Ok(self.post::<SealedReply>(&format!("/api/dm-messages/{message}/edit"), sealed).await?.message)
     }
 
     /// A private message's earlier texts, sealed, oldest first; the current one is the message.
@@ -561,11 +573,11 @@ impl Api {
 
     /// `None` clears your reactions to the message.
     pub async fn react_dm(&self, message: MessageId, sealed: Option<&Sealed>) -> Result<Value> {
-        let body = match sealed {
-            Some(s) => json!({ "sealed": s.text, "senderKey": s.sender_key, "recipientKey": s.recipient_key }),
-            None => json!({ "sealed": null }),
-        };
-        self.post(&format!("/api/dm-messages/{message}/react"), body).await
+        let path = format!("/api/dm-messages/{message}/react");
+        match sealed {
+            Some(s) => self.post(&path, s).await,
+            None => self.post(&path, json!({ "sealed": null })).await,
+        }
     }
 
     pub async fn read_dm(&self, id: ConversationId, up_to: MessageId) -> Result<Value> {
@@ -689,22 +701,7 @@ impl Api {
 
     async fn download_part(&self, hash: &str, part: &std::path::Path, size: Option<u64>, progress: &Progress) -> Result<u64> {
         use sha2::Digest;
-        let base = self.base();
-        let url = format!("{base}/api/uploads/{hash}");
-        let unreachable = || ApiError::unreachable(&base);
-        let mut res = tokio::time::timeout(STALL, self.authed(self.http.get(url)).send())
-            .await
-            .map_err(|_| unreachable())?
-            .map_err(|_| unreachable())?;
-        let status = res.status().as_u16();
-        if !(200..300).contains(&status) {
-            return Err(ApiError {
-                status,
-                code: ErrorCode::NoSuchFile,
-                message: message_for(ErrorCode::NoSuchFile, status, &Value::Null),
-                body: Value::Null,
-            });
-        }
+        let mut res = self.open_file(&format!("/api/uploads/{hash}")).await?;
         let cap = self.file_cap();
         if res.content_length().is_some_and(|n| n > cap) {
             return Err(too_big());
@@ -715,7 +712,7 @@ impl Api {
         let mut buf = Vec::with_capacity(WRITE_BYTES);
         let mut received = 0u64;
         loop {
-            let chunk = tokio::time::timeout(STALL, res.chunk()).await.map_err(|_| unreachable())?.map_err(|_| unreachable())?;
+            let chunk = self.unstalled(res.chunk()).await?;
             let done = chunk.is_none();
             if let Some(chunk) = chunk {
                 if received + chunk.len() as u64 > cap {
@@ -766,36 +763,40 @@ impl Api {
     /// A file whole, in memory. Given up on as soon as more than `cap` bytes came: the hash is only
     /// checked at the end, so a server sending without end would otherwise fill the memory first.
     async fn file(&self, path: &str, cap: u64) -> Result<(Vec<u8>, String)> {
-        let base = self.base();
-        let url = format!("{base}{path}");
-        // No limit on the time it takes: a 25 MB file from a Pi at home can take minutes. What ends
-        // one is the server not answering, or the file not moving, for `STALL`.
-        let unreachable = || ApiError::unreachable(&base);
-        let mut res = tokio::time::timeout(STALL, self.authed(self.http.get(url)).send())
-            .await
-            .map_err(|_| unreachable())?
-            .map_err(|_| unreachable())?;
-        let status = res.status().as_u16();
-        if !(200..300).contains(&status) {
-            return Err(ApiError {
-                status,
-                code: ErrorCode::NoSuchFile,
-                message: message_for(ErrorCode::NoSuchFile, status, &Value::Null),
-                body: Value::Null,
-            });
-        }
+        let mut res = self.open_file(path).await?;
         let ct = res.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_string();
         if res.content_length().is_some_and(|n| n > cap) {
             return Err(too_big());
         }
         let mut bytes = Vec::with_capacity(res.content_length().unwrap_or(0).min(64 << 20) as usize);
-        while let Some(chunk) = tokio::time::timeout(STALL, res.chunk()).await.map_err(|_| unreachable())?.map_err(|_| unreachable())? {
+        while let Some(chunk) = self.unstalled(res.chunk()).await? {
             if (bytes.len() + chunk.len()) as u64 > cap {
                 return Err(too_big());
             }
             bytes.extend_from_slice(&chunk);
         }
         Ok((bytes, ct))
+    }
+
+    /// The answer to a GET of a stored file, its body still to come. No limit on the time a file
+    /// takes: a 25 MB one from a Pi at home can take minutes. What ends one is the server not
+    /// answering, or the file not moving, for `STALL` (see `unstalled`).
+    async fn open_file(&self, path: &str) -> Result<reqwest::Response> {
+        let url = format!("{}{path}", self.base());
+        let res = self.unstalled(self.authed(self.http.get(url)).send()).await?;
+        let status = res.status().as_u16();
+        if !(200..300).contains(&status) {
+            let message = message_for(ErrorCode::NoSuchFile, status, &Value::Null);
+            return Err(ApiError { status, ..ApiError::local(ErrorCode::NoSuchFile, message) });
+        }
+        Ok(res)
+    }
+
+    /// What `step` of a download gives, unless it goes `STALL` without one: the server is then
+    /// taken for unreachable, as it is when the step fails.
+    async fn unstalled<T, E>(&self, step: impl Future<Output = std::result::Result<T, E>>) -> Result<T> {
+        let stalled = || ApiError::unreachable(&self.base());
+        tokio::time::timeout(STALL, step).await.map_err(|_| stalled())?.map_err(|_| stalled())
     }
 
     // Emoji and soundpad.
@@ -854,11 +855,11 @@ impl Api {
             .timeout(Duration::from_secs(20))
             .send()
             .await
-            .map_err(|_| ApiError {
-                status: 0,
-                code: ErrorCode::MediaUnreachable,
-                message: tr!("Can't reach the media server.", "Não foi possível acessar o servidor de mídia.").into(),
-                body: Value::Null,
+            .map_err(|_| {
+                ApiError::local(
+                    ErrorCode::MediaUnreachable,
+                    tr!("Can't reach the media server.", "Não foi possível acessar o servidor de mídia."),
+                )
             })?;
         let status = res.status().as_u16();
         let location = res.headers().get("location").and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -927,9 +928,12 @@ struct SealedReply {
     message: SealedMessage,
 }
 
-/// Something sealed for a private conversation, and the two keys it was sealed to.
-#[derive(Clone, Debug)]
+/// Something sealed for a private conversation, and the two keys it was sealed to, as a request
+/// carries them.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Sealed {
+    #[serde(rename = "sealed")]
     pub text: String,
     pub sender_key: KeyId,
     pub recipient_key: KeyId,
@@ -943,25 +947,17 @@ const WRITE_BYTES: usize = 1 << 20;
 
 /// A download bigger than anything the server could have been sent: not kept.
 fn too_big() -> ApiError {
-    ApiError {
-        status: 0,
-        code: ErrorCode::FileTooLarge,
-        message: tr!(
+    ApiError::local(
+        ErrorCode::FileTooLarge,
+        tr!(
             "The server sent more than that file can be, so it was not kept.",
             "O servidor mandou mais do que esse arquivo pode ter, então ele não foi guardado."
-        )
-        .into(),
-        body: Value::Null,
-    }
+        ),
+    )
 }
 
 fn broken_download(why: String) -> ApiError {
-    ApiError {
-        status: 0,
-        code: ErrorCode::Unknown,
-        message: trf!("The download broke off: {}", "O download foi interrompido: {}", why),
-        body: Value::Null,
-    }
+    ApiError::local(ErrorCode::Unknown, trf!("The download broke off: {}", "O download foi interrompido: {}", why))
 }
 
 /// How long an upload of `bytes` may take in all: a minute, or longer at 64 KB/s, so a big file
@@ -1161,6 +1157,14 @@ mod tests {
                     head.push(byte[0]);
                 }
                 let head = String::from_utf8_lossy(&head).to_string();
+                // Read the body too: closing with it unread makes the socket reset, which can reach
+                // the client before the reply does.
+                let length = head
+                    .lines()
+                    .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")))
+                    .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let _ = std::io::copy(&mut (&mut stream).take(length as u64), &mut std::io::sink());
                 let _ = stream.write_all(&reply(&head));
                 seen.lock().push(head);
             }
@@ -1222,6 +1226,33 @@ mod tests {
         assert!(!may_follow(&from, &to("http://pi.local:9000/api/x")), "another port is another server");
         assert!(!may_follow(&from, &to("http://evil.example/api/x")));
         assert!(!may_follow(&to("https://h.example.com"), &to("http://h.example.com")), "never down to plain HTTP");
+    }
+
+    #[test]
+    fn replies_are_read_as_before_and_sealed_bodies_written_as_the_server_reads_them() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let reply = |status: &str, body: &'static str| {
+            let status = status.to_string();
+            answering(move |_| {
+                format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
+            })
+            .0
+        };
+        let api = Api::new();
+        api.set_server(&reply("200 OK", ""), "");
+        assert_eq!(rt.block_on(api.logout()).unwrap(), Value::Null, "no body is a null reply, which a `Value` takes");
+        assert_eq!(rt.block_on(api.health()).unwrap_err().code, ErrorCode::BadReply);
+        api.set_server(&reply("200 OK", r#"{"ok":true,"name":"Pi"}"#), "");
+        assert_eq!(rt.block_on(api.health()).unwrap().name.as_deref(), Some("Pi"));
+        api.set_server(&reply("200 OK", r#"{"ok":"yes"}"#), "");
+        let bad = rt.block_on(api.health()).unwrap_err();
+        assert_eq!((bad.code, bad.body), (ErrorCode::BadReply, json!({ "ok": "yes" })));
+        api.set_server(&reply("403 Forbidden", r#"{"error":"owner_only","extra":1}"#), "");
+        let refused = rt.block_on(api.health()).unwrap_err();
+        assert_eq!((refused.status, refused.code, refused.body["extra"].clone()), (403, ErrorCode::OwnerOnly, json!(1)));
+
+        let sealed = Sealed { text: "abc".into(), sender_key: 4, recipient_key: 5 };
+        assert_eq!(serde_json::to_value(&sealed).unwrap(), json!({ "sealed": "abc", "senderKey": 4, "recipientKey": 5 }));
     }
 
     #[test]

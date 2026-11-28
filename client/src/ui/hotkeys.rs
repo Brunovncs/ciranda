@@ -95,7 +95,7 @@ pub fn sync(cx: &mut App) {
         && let Some(bound) = p.server_clip_hotkeys(base)
     {
         for id in clips {
-            if let Some(c) = bound.get(&id.to_string()).and_then(|a| Combo::parse(a)) {
+            if let Some(c) = bound.get(id).and_then(|a| Combo::parse(a)) {
                 wanted.push((HotkeyAction::Clip(*id), c));
             }
         }

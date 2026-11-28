@@ -2,7 +2,7 @@
 //! which lets observers redraw and saves. Saving happens off the UI thread; a slider's level is
 //! saved once it settles rather than on every step of a drag.
 
-use crate::core::settings::{self, Settings, Store};
+use crate::core::settings::{self, Moved, Settings, Store};
 use gpui::{App, BorrowAppContext, Global, Task};
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -67,15 +67,11 @@ pub fn set_prefs(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     }
     cx.update_global::<Prefs, _>(|p, cx| {
         let before = std::mem::replace(&mut p.store.values, next);
-        p.redraw = !p.store.values.same_but_levels(&before);
+        let moved = p.store.values.moved_from(before);
+        p.redraw = moved != Moved::Levels;
         follow(&p.store.values);
         // A colour being dragged across the picker redraws everything but is written once it settles.
-        let colour_only = {
-            let mut b = before.clone();
-            b.custom_theme.clone_from(&p.store.values.custom_theme);
-            b == p.store.values
-        };
-        if p.redraw && !colour_only {
+        if moved == Moved::Further {
             p.save(cx);
         } else {
             p.pending = Some(cx.spawn(async |cx| {

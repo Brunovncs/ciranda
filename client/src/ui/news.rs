@@ -6,7 +6,7 @@ use super::Root;
 use crate::core::update::is_newer;
 use crate::news::{self, Entry, Kind as NoteKind};
 use crate::prefs::{prefs, set_prefs};
-use crate::theme::{Theme, current, px};
+use crate::theme::{Theme, current, px, text};
 use crate::ui::overlay::{self, Dismiss, dialog_card};
 use crate::widgets::*;
 use gpui::prelude::FluentBuilder;
@@ -200,9 +200,18 @@ impl Render for News {
                             .flex()
                             .flex_col()
                             .gap(px(3.))
-                            .child(div().text_size(px(20.)).line_height(px(26.)).font_weight(FontWeight::BOLD).text_color(t.text).child(
-                                if greeting { tr!("What's new", "Novidades") } else { tr!("Version history", "Histórico de versões") },
-                            ))
+                            .child(
+                                div()
+                                    .text_size(px(text::HEADLINE.0))
+                                    .line_height(px(text::HEADLINE.1))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.text)
+                                    .child(if greeting {
+                                        tr!("What's new", "Novidades")
+                                    } else {
+                                        tr!("Version history", "Histórico de versões")
+                                    }),
+                            )
                             .child(caption(subtitle, t.text2)),
                     )
                     .child(icon_button("news-close", "close", &t).on_click(cx.listener(|_, _, _, cx| cx.emit(Dismiss)))),

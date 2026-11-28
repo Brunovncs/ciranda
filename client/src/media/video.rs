@@ -38,11 +38,15 @@ pub enum TileKind {
 }
 
 impl TileKind {
-    pub fn path(self) -> &'static str {
+    pub fn feed(self) -> Feed {
         match self {
-            TileKind::Camera => "c",
-            TileKind::Screen => "s",
+            TileKind::Camera => Feed::Camera,
+            TileKind::Screen => Feed::Screen,
         }
+    }
+
+    pub fn path(self) -> &'static str {
+        self.feed().letter()
     }
 }
 
@@ -564,10 +568,10 @@ pub fn sync_tiles(voice: &mut Voice, roster: &[Member], me: UserId, cx: &mut Con
         .filter(|m| m.user_id != me)
         .flat_map(|m| {
             let mut v = Vec::new();
-            if m.publishes("c") {
+            if m.publishes(Feed::Camera) {
                 v.push((m.user_id, m.mid, TileKind::Camera));
             }
-            if m.publishes("s") {
+            if m.publishes(Feed::Screen) {
                 v.push((m.user_id, m.mid, TileKind::Screen));
             }
             v

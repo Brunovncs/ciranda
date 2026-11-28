@@ -2,18 +2,12 @@
 //! live in `admin.rs`.
 
 use super::ServerView;
-use crate::core::types::{ErrorCode, User};
+use crate::core::types::ErrorCode;
 use crate::core::{self};
 use crate::prefs::{prefs, set_prefs};
 use crate::session::Session;
 use crate::ui::overlay::{Ask, toast};
 use gpui::{Context, PathPromptOptions, Task, Window};
-
-fn set_me(s: &mut Session, user: User, cx: &mut Context<Session>) {
-    s.me = user.clone();
-    s.users.insert(user.id, user);
-    cx.notify();
-}
 
 impl ServerView {
     /// Picks a picture, crops it to a 256 px square, and makes it your avatar.
@@ -33,13 +27,11 @@ impl ServerView {
                 Ok(bytes) => session.update(cx, |s, cx| {
                     s.call(
                         cx,
-                        move |api| {
-                            Box::pin(async move {
-                                let up = api.upload(bytes, "image/jpeg").await?;
-                                api.set_avatar(Some(&up.hash)).await
-                            })
+                        move |api| async move {
+                            let up = api.upload(bytes, "image/jpeg").await?;
+                            api.set_avatar(Some(&up.hash)).await
                         },
-                        set_me,
+                        Session::set_user,
                     )
                 }),
                 Err(e) => toast(e, cx),
@@ -49,24 +41,24 @@ impl ServerView {
     }
 
     pub fn remove_avatar(&mut self, cx: &mut Context<Self>) {
-        self.session.update(cx, |s, cx| s.call(cx, |api| Box::pin(async move { api.set_avatar(None).await }), set_me));
+        self.session.update(cx, |s, cx| s.call(cx, |api| async move { api.set_avatar(None).await }, Session::set_user));
     }
 
     /// An empty name goes back to the username.
     pub fn set_display_name(&mut self, name: String, cx: &mut Context<Self>) {
-        self.session.update(cx, |s, cx| s.call(cx, move |api| Box::pin(async move { api.set_display_name(&name).await }), set_me));
+        self.session.update(cx, |s, cx| s.call(cx, move |api| async move { api.set_display_name(&name).await }, Session::set_user));
     }
 
     /// Your name's effect, or `None` for a plain name.
     pub fn set_name_fx(&mut self, fx: Option<&'static str>, cx: &mut Context<Self>) {
-        self.session.update(cx, |s, cx| s.call(cx, move |api| Box::pin(async move { api.set_name_fx(fx).await }), set_me));
+        self.session.update(cx, |s, cx| s.call(cx, move |api| async move { api.set_name_fx(fx).await }, Session::set_user));
     }
 
     /// Resolves to what went wrong, or `None` once the password is changed. The server ends every
     /// sign-in of the account, so this one carries on with the new token it hands back.
     pub fn change_password(&mut self, current: String, password: String, cx: &mut Context<Self>) -> Task<Option<String>> {
         let api = self.session.read(cx).api.clone();
-        let user = self.session.read(cx).me.nickname.clone();
+        let user = self.session.read(cx).me().nickname.clone();
         cx.spawn(async move |_, cx| {
             let (a, new) = (api.clone(), password.clone());
             match core::run(async move { a.change_password(&current, &new).await }).await {
@@ -100,8 +92,8 @@ impl ServerView {
         let session = self.session.clone();
         let root = self.root.clone();
         let s = session.read(cx);
-        let server = s.server_name.clone();
-        let text = if prefs(cx).account_password(&s.api.base(), &s.me.nickname).is_empty() {
+        let server = s.server_name().to_string();
+        let text = if prefs(cx).account_password(&s.api.base(), &s.me().nickname).is_empty() {
             trf!("You will need your password to get back into {}.", "Você vai precisar da sua senha para entrar de novo em {}.", server)
         } else {
             trf!(

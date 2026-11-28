@@ -317,6 +317,17 @@ pub struct Message {
     pub private: Option<Private>,
 }
 
+impl Message {
+    /// Where it was written. A private conversation's message keeps the conversation's id in
+    /// `channel_id`, so that is only a channel's id when `private` is none.
+    pub fn room(&self) -> Room {
+        match self.private {
+            Some(_) => Room::Dm(self.channel_id),
+            None => Room::Channel(self.channel_id),
+        }
+    }
+}
+
 /// The message a reply answers, as much of it as a reader needs to recognise it when that part of
 /// the conversation is not loaded: the server's preview for a channel, sealed in the message for a
 /// private one.
@@ -366,21 +377,48 @@ pub struct Private {
     pub file: Option<SealedFile>,
     /// A line the server wrote about a call.
     pub call: Option<CallMeta>,
-    /// It did not open here: sealed to a key this computer does not have.
-    pub unreadable: bool,
-    /// It opened, but not where it was sealed to be: an old message sent again under a new id, two
-    /// messages' words swapped, or an edit put on another message. Only the server can do that, so
-    /// it is refused (and `unreadable` is set too).
-    pub out_of_place: bool,
-    /// Sealed with a key of the other person's that this computer has not accepted for them: what
-    /// a new key looks like after a reinstall, and also what somebody in the middle would. The
-    /// conversation says so above the messages until the change is accepted.
-    pub unconfirmed: bool,
+    /// How it opened here.
+    pub opened: Opened,
     /// The message's own random id, sealed inside it and the same across its edits. None for one
     /// sent by a version from before it existed.
     pub mid: Option<String>,
     /// Its edit count as sealed: 0 as first sent.
     pub rev: u32,
+}
+
+impl Private {
+    /// It shows as not opened: sealed to a key this computer does not have, or refused for being
+    /// out of place.
+    pub fn unreadable(&self) -> bool {
+        matches!(self.opened, Opened::Unreadable | Opened::OutOfPlace)
+    }
+
+    pub fn out_of_place(&self) -> bool {
+        self.opened == Opened::OutOfPlace
+    }
+
+    pub fn unconfirmed(&self) -> bool {
+        self.opened == Opened::Unconfirmed
+    }
+}
+
+/// How a private message opened on this computer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Opened {
+    /// It opened, sealed with keys this computer accepts. Also a line about a call, which is not
+    /// sealed at all.
+    #[default]
+    Confirmed,
+    /// It opened, but sealed with a key of the other person's that this computer has not accepted
+    /// for them: what a new key looks like after a reinstall, and also what somebody in the middle
+    /// would. The conversation says so above the messages until the change is accepted.
+    Unconfirmed,
+    /// It did not open here: sealed to a key this computer does not have.
+    Unreadable,
+    /// It opened, but not where it was sealed to be: an old message sent again under a new id, two
+    /// messages' words swapped, or an edit put on another message. Only the server can do that, so
+    /// it is refused and shows as unreadable.
+    OutOfPlace,
 }
 
 /// An attachment in a private conversation: the server has only its ciphertext.
@@ -395,10 +433,40 @@ pub struct SealedFile {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CallMeta {
-    /// "ended", "missed" or "declined".
-    pub outcome: String,
+    pub outcome: CallOutcome,
     #[serde(default)]
     pub duration_ms: Option<u64>,
+}
+
+/// How a private call ended, as the server writes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CallOutcome {
+    /// It was answered, and both of you were on it.
+    Ended,
+    Missed,
+    Declined,
+    /// Also any outcome this client does not know: it reads as a call nobody answered.
+    #[serde(other)]
+    Other,
+}
+
+impl CallOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CallOutcome::Ended => "ended",
+            CallOutcome::Missed => "missed",
+            CallOutcome::Declined => "declined",
+            CallOutcome::Other => "other",
+        }
+    }
+}
+
+/// So code that names an outcome as the server writes it compares as it did with the string.
+impl PartialEq<&str> for CallOutcome {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
 }
 
 /// Someone's public identity key, as `/api/keys` lists them.
@@ -455,7 +523,7 @@ pub struct SealedMessage {
     pub conversation_id: ConversationId,
     pub user_id: UserId,
     #[serde(default)]
-    pub kind: String,
+    pub kind: MessageKind,
     #[serde(default)]
     pub sender_key: Option<KeyId>,
     #[serde(default)]
@@ -472,6 +540,18 @@ pub struct SealedMessage {
     pub created_at: i64,
     #[serde(default)]
     pub edited_at: Option<i64>,
+}
+
+/// What a private conversation's message is: words (and perhaps a file) sealed by its sender, or a
+/// line the server wrote about a call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MessageKind {
+    Call,
+    /// Also any kind this client does not know: it is opened as sealed words.
+    #[default]
+    #[serde(other)]
+    Text,
 }
 
 /// One person's reactions to a message, sealed as one.
@@ -553,7 +633,7 @@ pub struct CallInfo {
     #[serde(default)]
     pub recipient_key: KeyId,
     #[serde(default)]
-    pub outcome: Option<String>,
+    pub outcome: Option<CallOutcome>,
     #[serde(default, deserialize_with = "lenient")]
     pub roster: Vec<Member>,
 }
@@ -586,10 +666,11 @@ impl Place {
 
     /// A member's media path, as the server names them: `vc-<cid>-<mid>-<k>` in a channel,
     /// `dm.<conversation>.<mid>.<k>` in a call.
-    pub fn path(self, mid: i64, kind: &str) -> String {
+    pub fn path(self, mid: i64, feed: Feed) -> String {
+        let k = feed.letter();
         match self {
-            Place::Channel(id) => format!("vc-{}-{}-{kind}", base36(id), base36(mid)),
-            Place::Call(id) => format!("dm.{}.{}.{kind}", base36(id), base36(mid)),
+            Place::Channel(id) => format!("vc-{}-{}-{k}", base36(id), base36(mid)),
+            Place::Call(id) => format!("dm.{}.{}.{k}", base36(id), base36(mid)),
         }
     }
 
@@ -676,9 +757,9 @@ pub struct Member {
     /// The channel's microphone lock applies to them (everyone but the owner).
     #[serde(default)]
     pub mic_locked: bool,
-    /// Which of their paths are live: `v` voice, `c` camera, `s` screen.
-    #[serde(default)]
-    pub publishing: Vec<String>,
+    /// Which of their paths are live.
+    #[serde(default, deserialize_with = "known_feeds")]
+    pub publishing: Vec<Feed>,
 }
 
 impl Member {
@@ -687,9 +768,42 @@ impl Member {
         self.force_muted || self.mic_locked
     }
 
-    pub fn publishes(&self, kind: &str) -> bool {
-        self.publishing.iter().any(|k| k == kind)
+    pub fn publishes(&self, feed: Feed) -> bool {
+        self.publishing.contains(&feed)
     }
+}
+
+/// One of a member's media paths, by the letter the server names it with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Feed {
+    #[serde(rename = "v")]
+    Voice,
+    #[serde(rename = "c")]
+    Camera,
+    #[serde(rename = "s")]
+    Screen,
+}
+
+impl Feed {
+    pub fn letter(self) -> &'static str {
+        match self {
+            Feed::Voice => "v",
+            Feed::Camera => "c",
+            Feed::Screen => "s",
+        }
+    }
+}
+
+/// So code that names a path by its letter compares as it did with the string.
+impl PartialEq<&str> for Feed {
+    fn eq(&self, other: &&str) -> bool {
+        self.letter() == *other
+    }
+}
+
+/// The paths this client knows, from a list that may name newer ones: those mean nothing here.
+fn known_feeds<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Feed>, D::Error> {
+    Ok(Vec::<Value>::deserialize(d)?.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -840,7 +954,7 @@ pub enum MusicStatus {
     Idle,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Repeat {
     All,
@@ -851,14 +965,6 @@ pub enum Repeat {
 }
 
 impl Repeat {
-    pub fn wire(self) -> &'static str {
-        match self {
-            Repeat::Off => "off",
-            Repeat::All => "all",
-            Repeat::One => "one",
-        }
-    }
-
     /// What pressing the button goes to.
     pub fn next(self) -> Repeat {
         match self {
@@ -1120,8 +1226,12 @@ mod tests {
 
     #[test]
     fn places_name_their_paths_as_the_server_does() {
-        assert_eq!(Place::Channel(41).path(2, "v"), "vc-15-2-v");
-        assert_eq!(Place::Call(41).path(2, "s"), "dm.15.2.s");
+        assert_eq!(Place::Channel(41).path(2, Feed::Voice), "vc-15-2-v");
+        assert_eq!(Place::Call(41).path(2, Feed::Screen), "dm.15.2.s");
+        let m: Member = serde_json::from_str(r#"{"mid":2,"userId":1,"publishing":["v","x","s"]}"#).unwrap();
+        assert_eq!(m.publishing, [Feed::Voice, Feed::Screen], "a path this client does not know is passed over");
+        assert!(m.publishes(Feed::Screen) && !m.publishes(Feed::Camera));
+        assert_eq!(serde_json::to_value(&m).unwrap()["publishing"], serde_json::json!(["v", "s"]));
         assert_eq!(Place::Call(3).with(serde_json::json!({ "muted": true })), serde_json::json!({ "conversationId": 3, "muted": true }));
     }
 
@@ -1132,12 +1242,23 @@ mod tests {
             "meta":{"outcome":"ended","durationMs":61000},"attachmentHash":null,"reactions":[],"createdAt":5,"editedAt":null}"#,
         )
         .unwrap();
-        assert_eq!(m.meta.unwrap().duration_ms, Some(61000));
+        assert_eq!(m.kind, MessageKind::Call);
+        let meta = m.meta.unwrap();
+        assert_eq!((meta.outcome, meta.duration_ms), (CallOutcome::Ended, Some(61000)));
+        assert!(meta.outcome == "ended");
         let c: CallInfo = serde_json::from_str(
             r#"{"conversationId":2,"callerId":1,"calleeId":3,"state":"ringing","startedAt":1,"answeredAt":null,"sealedKey":"x","senderKey":4,"recipientKey":5}"#,
         )
         .unwrap();
-        assert_eq!(c.state, CallPhase::Ringing);
+        assert_eq!((c.state, c.outcome), (CallPhase::Ringing, None));
+        let c: CallInfo =
+            serde_json::from_str(r#"{"conversationId":2,"callerId":1,"calleeId":3,"state":"ended","outcome":"declined"}"#).unwrap();
+        assert_eq!(c.outcome, Some(CallOutcome::Declined));
+        let m: SealedMessage =
+            serde_json::from_str(r#"{"id":9,"conversationId":2,"userId":1,"kind":"poll","meta":{"outcome":"vanished"}}"#).unwrap();
+        assert_eq!((m.kind, m.meta.map(|c| c.outcome)), (MessageKind::Text, Some(CallOutcome::Other)), "unknown values fall back");
+        assert_eq!(serde_json::from_str::<SealedMessage>(r#"{"id":9,"conversationId":2,"userId":1}"#).unwrap().kind, MessageKind::Text);
+        assert_eq!(serde_json::to_value(Repeat::All.next()).unwrap(), "one");
         let t: VoiceTokens =
             serde_json::from_str(r#"{"conversationId":2,"token":"t","publish":{"voice":"a","cam":"b","screen":"c"},"whepBase":"w"}"#)
                 .unwrap();

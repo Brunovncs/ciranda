@@ -10,7 +10,7 @@ use crate::core::types::{AuthReply, ErrorCode, Health, IceServer, User};
 use crate::core::{self};
 use crate::prefs::{prefs, set_prefs};
 use crate::text_field::{TextField, TextFieldEvent};
-use crate::theme::{Theme, current, px, radius};
+use crate::theme::{Theme, current, px, radius, text};
 use crate::ui::overlay::{Dismiss, dialog_card};
 use crate::widgets::*;
 use gpui::prelude::FluentBuilder;
@@ -47,8 +47,7 @@ const LOADING_AT_LEAST: Duration = Duration::from_millis(350);
 
 pub struct ConnectView {
     focus: FocusHandle,
-    server: Entity<TextField>,
-    door: Entity<TextField>,
+    check: ServerCheck,
     nickname: Entity<TextField>,
     password: Entity<TextField>,
     confirm: Entity<TextField>,
@@ -57,8 +56,6 @@ pub struct ConnectView {
     mode: Mode,
     busy: bool,
     error: Option<String>,
-    /// What the last probe of the server said, for the hints under the form.
-    health: Option<Health>,
     /// A saved sign-in for this nickname, so the password can stay empty.
     saved_token: bool,
     /// Going straight in with the saved sign-in, to the server of this name: the loading screen
@@ -66,12 +63,6 @@ pub struct ConnectView {
     resuming: Option<String>,
     /// When the loading screen came up, so it stays long enough to be seen rather than blink.
     resuming_since: std::time::Instant,
-    /// Asks the server about itself while the address is typed, and checks its password once
-    /// its box is left.
-    probe: Task<()>,
-    /// The address and server password last checked together, so leaving the box again with
-    /// the same in it costs no attempt.
-    door_checked: Option<(String, String)>,
 }
 
 impl EventEmitter<ConnectEvent> for ConnectView {}
@@ -99,16 +90,15 @@ impl ConnectView {
                 TextFieldEvent::Submit => this.connect(cx),
                 TextFieldEvent::Changed => {
                     this.error = None;
-                    if f == this.server && this.take_invite(cx) {
+                    if f == this.check.server && this.take_invite(cx) {
                         return;
                     }
-                    // Never the server password as it is typed: the server counts every wrong
-                    // one it is sent, and a few half-typed ones would lock this computer out.
-                    if f == this.server {
-                        this.probe(cx);
+                    // The address only, never the server password as it is typed (`ServerCheck`).
+                    if f == this.check.server {
+                        probe(this, cx);
                     }
                     // Another server or name: the password kept for that one, if any.
-                    if f == this.server || f == this.nickname {
+                    if f == this.check.server || f == this.nickname {
                         this.restore_password(cx);
                     }
                     cx.notify();
@@ -129,8 +119,7 @@ impl ConnectView {
         let saved_token = !p.session_token.is_empty() && !p.username.is_empty();
         let mut this = ConnectView {
             focus: cx.focus_handle(),
-            server,
-            door,
+            check: ServerCheck::new(server, door),
             nickname,
             password,
             confirm,
@@ -139,17 +128,14 @@ impl ConnectView {
             mode: Mode::SignIn,
             busy: false,
             error,
-            health: None,
             saved_token,
             resuming: None,
             resuming_since: std::time::Instant::now(),
-            probe: Task::ready(()),
-            door_checked: None,
         };
-        let door_focus = this.door.focus_handle(cx);
-        cx.on_blur(&door_focus, window, |this: &mut ConnectView, _, cx| this.check_door(false, cx)).detach();
+        let door_focus = this.check.door.focus_handle(cx);
+        cx.on_blur(&door_focus, window, |this: &mut ConnectView, _, cx| check_door(this, false, cx)).detach();
         let first = if p.server_url.is_empty() {
-            this.server.clone()
+            this.check.server.clone()
         } else if p.username.is_empty() || saved_token {
             this.nickname.clone()
         } else {
@@ -167,75 +153,24 @@ impl ConnectView {
         }
         // A server password kept from last time is checked once, with the address; going straight
         // in checks it anyway, so then the address alone is asked about.
-        if this.resuming.is_none() && !this.door.read(cx).text().is_empty() {
-            this.check_door(true, cx);
+        if this.resuming.is_none() {
+            look_up(&mut this, cx);
         } else {
-            this.probe(cx);
+            probe(&mut this, cx);
         }
         this
     }
 
-    /// An invite link pasted as the address (`core::invite`): the address and the server password
-    /// go in their boxes, the form asks for a new account, and the password is checked at once.
+    /// An invite link pasted as the address: the form asks for a new account.
     fn take_invite(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(invite) = Invite::parse(&self.server.read(cx).text()) else { return false };
-        self.server.update(cx, |f, cx| f.set_text(&invite.server, cx));
-        self.door.update(cx, |f, cx| f.set_text(&invite.password, cx));
+        if !self.check.take_invite(cx) {
+            return false;
+        }
         self.mode = Mode::Register;
         self.restore_password(cx);
-        if invite.password.is_empty() {
-            self.probe(cx);
-        } else {
-            self.check_door(true, cx);
-        }
+        look_up(self, cx);
         cx.notify();
         true
-    }
-
-    /// Whether the server has accounts and an owner decides which fields the form shows, so it is
-    /// asked as soon as the address is in, not only after a failed attempt. Without the server
-    /// password: a server that has one says only that until it is checked (`check_door`).
-    fn probe(&mut self, cx: &mut Context<Self>) {
-        let server = self.text(&self.server, cx);
-        if server.is_empty() {
-            self.health = None;
-            self.probe = Task::ready(());
-            return;
-        }
-        self.probe = probe(server, None, TYPING_PAUSE, cx, |this: &mut ConnectView, got, cx| {
-            let health = got.ok();
-            if no_accounts(&health) && this.mode == Mode::SignIn {
-                this.mode = Mode::Register;
-            }
-            this.health = health;
-            cx.notify();
-        });
-    }
-
-    /// The server password, checked once its box is left (or, with `kept`, as it was kept from
-    /// last time): one attempt, not one per pause in typing. Only where the server asks for one,
-    /// and not again for the same address and password.
-    fn check_door(&mut self, kept: bool, cx: &mut Context<Self>) {
-        let server = self.text(&self.server, cx);
-        let door = self.door.read(cx).text();
-        let wanted = kept || self.health.as_ref().is_some_and(|h| h.password_required);
-        let checked = (server.clone(), door.clone());
-        if server.is_empty() || door.is_empty() || !wanted || self.door_checked.as_ref() == Some(&checked) {
-            return;
-        }
-        self.door_checked = Some(checked);
-        self.probe = probe(server, Some(door), Duration::ZERO, cx, |this: &mut ConnectView, got, cx| {
-            if let Some(why) = door_said(&got) {
-                this.error = Some(why);
-            }
-            if let Ok(h) = got {
-                if no_accounts(&Some(h.clone())) && this.mode == Mode::SignIn {
-                    this.mode = Mode::Register;
-                }
-                this.health = Some(h);
-            }
-            cx.notify();
-        });
     }
 
     fn text(&self, f: &Entity<TextField>, cx: &Context<Self>) -> String {
@@ -254,7 +189,7 @@ impl ConnectView {
         self.saved_token
             && self.mode == Mode::SignIn
             && self.nickname(cx) == p.username
-            && same_server(&self.text(&self.server, cx), &p.server_url)
+            && same_server(&self.text(&self.check.server, cx), &p.server_url)
     }
 
     /// Puts the password kept for this server and name in the box, so signing in again is a
@@ -264,7 +199,7 @@ impl ConnectView {
         if self.signed_in(cx) || self.mode != Mode::SignIn {
             return;
         }
-        let kept = prefs(cx).account_password(&self.text(&self.server, cx), &self.nickname(cx)).to_string();
+        let kept = prefs(cx).account_password(&self.text(&self.check.server, cx), &self.nickname(cx)).to_string();
         let field = self.password.read(cx);
         if field.text().is_empty() || field.is_saved() {
             self.password.update(cx, |f, cx| f.set_saved_text(&kept, cx));
@@ -281,7 +216,7 @@ impl ConnectView {
     fn set_remember(&mut self, on: bool, cx: &mut Context<Self>) {
         self.remember = on;
         if !on {
-            let (server, nickname) = (self.text(&self.server, cx), self.nickname(cx));
+            let (server, nickname) = (self.text(&self.check.server, cx), self.nickname(cx));
             if !prefs(cx).account_password(&server, &nickname).is_empty() {
                 set_prefs(cx, |p| p.keep_account_password(&server, &nickname, ""));
             }
@@ -296,8 +231,8 @@ impl ConnectView {
         if self.busy {
             return;
         }
-        let server = self.text(&self.server, cx);
-        let door = self.door.read(cx).text();
+        let server = self.text(&self.check.server, cx);
+        let door = self.check.door.read(cx).text();
         let nickname = self.nickname(cx);
         let password = self.password.read(cx).text();
         let confirm = self.confirm.read(cx).text();
@@ -361,7 +296,7 @@ impl ConnectView {
                             if h.has_accounts == Some(false) && this.mode == Mode::SignIn {
                                 this.mode = Mode::Register;
                             }
-                            this.health = Some(h);
+                            this.check.health = Some(h);
                         }
                         if expired {
                             this.saved_token = false;
@@ -398,10 +333,138 @@ impl ConnectView {
 /// How long typing in the address pauses before the server there is asked about.
 const TYPING_PAUSE: Duration = Duration::from_millis(400);
 
-/// Asks a server about itself after `wait`, for which fields a form shows. `door` is the server
-/// password to check with it, which the server counts towards its lockout when wrong: only ever
-/// one the person finished typing, never one on its way.
-fn probe<V: 'static>(
+/// What the sign-in screen and the dialog that adds a server both know of the server typed in:
+/// its address and password boxes, and what it said of itself, which decides the fields the form
+/// shows. The address is asked about as it is typed; the server password only once its box is left
+/// (or as it was kept or came in an invite), never as it is typed: the server counts every wrong
+/// one it is sent, and a few half-typed ones would lock this computer out.
+struct ServerCheck {
+    server: Entity<TextField>,
+    door: Entity<TextField>,
+    health: Option<Health>,
+    /// A probe answered for the address as typed, so a silent one reads as "nothing there".
+    probed: bool,
+    /// The address and server password last checked together, so leaving the box again with the
+    /// same in it costs no attempt.
+    door_checked: Option<(String, String)>,
+    probe: Task<()>,
+}
+
+/// A form with a `ServerCheck`, told each time the server answers.
+trait Checks: Sized + 'static {
+    fn check(&mut self) -> &mut ServerCheck;
+
+    /// The server answered (`check().health` is what it said); `door` is what to say about a
+    /// server password just checked, if anything.
+    fn heard(&mut self, door: Option<String>, cx: &mut Context<Self>);
+}
+
+impl ServerCheck {
+    fn new(server: Entity<TextField>, door: Entity<TextField>) -> ServerCheck {
+        ServerCheck { server, door, health: None, probed: false, door_checked: None, probe: Task::ready(()) }
+    }
+
+    fn address(&self, cx: &App) -> String {
+        self.server.read(cx).text().trim().to_string()
+    }
+
+    /// An invite link pasted as the address (`core::invite`): the address and the server password
+    /// go in their boxes.
+    fn take_invite(&self, cx: &mut App) -> bool {
+        let Some(invite) = Invite::parse(&self.server.read(cx).text()) else { return false };
+        self.server.update(cx, |f, cx| f.set_text(&invite.server, cx));
+        self.door.update(cx, |f, cx| f.set_text(&invite.password, cx));
+        true
+    }
+}
+
+/// Asks the server at the address about itself once typing pauses, without the server password:
+/// a server that has one says only that until it is checked (`check_door`).
+fn probe<V: Checks>(v: &mut V, cx: &mut Context<V>) {
+    let c = v.check();
+    let server = c.address(cx);
+    c.probed = false;
+    if server.is_empty() {
+        c.health = None;
+        c.probe = Task::ready(());
+        return;
+    }
+    c.probe = ask(server, None, TYPING_PAUSE, cx, |v: &mut V, got, cx| {
+        let c = v.check();
+        c.health = got.ok();
+        c.probed = true;
+        v.heard(None, cx);
+    });
+}
+
+/// The server password, checked once its box is left (or, with `kept`, as it was kept or came in
+/// an invite): one attempt, not one per pause in typing. Only where the server asks for one, and
+/// not again for the same address and password.
+fn check_door<V: Checks>(v: &mut V, kept: bool, cx: &mut Context<V>) {
+    let c = v.check();
+    let (server, door) = (c.address(cx), c.door.read(cx).text());
+    let wanted = kept || c.health.as_ref().is_some_and(|h| h.password_required);
+    let checked = (server.clone(), door.clone());
+    if server.is_empty() || door.is_empty() || !wanted || c.door_checked.as_ref() == Some(&checked) {
+        return;
+    }
+    c.door_checked = Some(checked);
+    c.probe = ask(server, Some(door), Duration::ZERO, cx, |v: &mut V, got, cx| {
+        let said = door_said(&got);
+        if let Ok(h) = got {
+            let c = v.check();
+            c.health = Some(h);
+            c.probed = true;
+        }
+        v.heard(said, cx);
+    });
+}
+
+/// The server at the address, with the server password in its box checked at once when there is
+/// one (kept from last time, or from an invite).
+fn look_up<V: Checks>(v: &mut V, cx: &mut Context<V>) {
+    if v.check().door.read(cx).text().is_empty() {
+        probe(v, cx);
+    } else {
+        check_door(v, true, cx);
+    }
+}
+
+impl Checks for ConnectView {
+    fn check(&mut self) -> &mut ServerCheck {
+        &mut self.check
+    }
+
+    fn heard(&mut self, door: Option<String>, cx: &mut Context<Self>) {
+        if let Some(why) = door {
+            self.error = Some(why);
+        }
+        if no_accounts(&self.check.health) && self.mode == Mode::SignIn {
+            self.mode = Mode::Register;
+        }
+        cx.notify();
+    }
+}
+
+impl Checks for AddServer {
+    fn check(&mut self) -> &mut ServerCheck {
+        &mut self.check
+    }
+
+    fn heard(&mut self, door: Option<String>, cx: &mut Context<Self>) {
+        if let Some(why) = door {
+            self.error = Some(why);
+        }
+        if no_accounts(&self.check.health) {
+            self.set_mode(Mode::Register, cx);
+        }
+        cx.notify();
+    }
+}
+
+/// Asks a server about itself after `wait`, with `door` as the server password to check, and
+/// hands on what it said.
+fn ask<V: 'static>(
     server: String,
     door: Option<String>,
     wait: Duration,
@@ -639,24 +702,25 @@ fn saved_password(t: &Theme) -> gpui::Div {
 
 /// Said wherever a password is about to cross the internet over plain HTTP.
 pub fn clear_text_warning(t: &Theme) -> gpui::Div {
-    div()
-        .flex()
-        .items_start()
-        .gap(px(10.))
-        .px(px(12.))
-        .py(px(10.))
-        .rounded(px(radius::CONTROL))
-        .bg(t.tint(t.caution))
-        .border_1()
-        .border_color(t.caution.opacity(0.4))
-        .child(icon("warning", 16., t.caution))
-        .child(div().flex_1().min_w(px(0.)).child(body(
-            tr!(
-                "This address is plain HTTP across the internet, so your password travels unencrypted and anyone along the way can read it. Use an https:// address if the server has one.",
-                "Este endereço usa HTTP sem criptografia pela internet, então qualquer um no caminho pode ler a sua senha. Use um endereço https:// se o servidor tiver um."
-            ),
-            t.text,
-        )))
+    callout(
+        t.caution,
+        Some("warning"),
+        tr!(
+            "This address is plain HTTP across the internet, so your password travels unencrypted and anyone along the way can read it. Use an https:// address if the server has one.",
+            "Este endereço usa HTTP sem criptografia pela internet, então qualquer um no caminho pode ler a sua senha. Use um endereço https:// se o servidor tiver um."
+        ),
+        t,
+    )
+}
+
+/// A form's text box under its label.
+fn text_field(name: &'static str, f: &Entity<TextField>, t: &Theme) -> gpui::Div {
+    field(name, f.clone(), t)
+}
+
+/// A link-like action in the accent, reachable with Tab.
+fn link(id: &'static str, text: &'static str, color: gpui::Hsla, t: &Theme) -> gpui::Stateful<gpui::Div> {
+    pressable(id, None, t).rounded(px(radius::INNER)).hover(|s| s.opacity(0.8)).child(caption(text, color))
 }
 
 impl Render for ConnectView {
@@ -672,12 +736,10 @@ impl Render for ConnectView {
                 .into_any_element();
         }
         let register = self.mode == Mode::Register;
-        let needs_owner = self.health.as_ref().is_some_and(|h| h.needs_owner);
-        let door_needed = self.health.as_ref().map(|h| h.password_required);
+        let needs_owner = self.check.health.as_ref().is_some_and(|h| h.needs_owner);
+        let door_needed = self.check.health.as_ref().map(|h| h.password_required);
         let saved = self.signed_in(cx);
-        let field = |label_text: &'static str, f: &Entity<TextField>, t: &Theme| {
-            div().flex().flex_col().gap(px(6.)).child(label(label_text, t)).child(f.clone())
-        };
+        let field = text_field;
         let form = div()
             .flex()
             .flex_col()
@@ -692,14 +754,14 @@ impl Render for ConnectView {
                             .flex_col()
                             .flex_1()
                             .gap(px(14.))
-                            .child(field(tr!("Server address", "Endereço do servidor"), &self.server, &t))
+                            .child(field(tr!("Server address", "Endereço do servidor"), &self.check.server, &t))
                             .child(field(
                                 if door_needed == Some(false) {
                                     tr!("Server password (not needed)", "Senha do servidor (não precisa)")
                                 } else {
                                     tr!("Server password", "Senha do servidor")
                                 },
-                                &self.door,
+                                &self.check.door,
                                 &t,
                             )),
                     )
@@ -711,9 +773,7 @@ impl Render for ConnectView {
                             .gap(px(14.))
                             .child(field(tr!("Username", "Nome de usuário"), &self.nickname, &t))
                             .when(!saved, |d| d.child(field(tr!("Password", "Senha"), &self.password, &t)))
-                            .when(saved, |d| {
-                                d.child(div().flex().flex_col().gap(px(6.)).child(label(tr!("Password", "Senha"), &t)).child(saved_password(&t)))
-                            })
+                            .when(saved, |d| d.child(crate::widgets::field(tr!("Password", "Senha"), saved_password(&t), &t)))
                             .when(register, |d| d.child(field(tr!("Confirm password", "Confirme a senha"), &self.confirm, &t)))
                             .when(needs_owner, |d| d.child(field(tr!("Owner key", "Chave de dono"), &self.owner_key, &t))),
                     ),
@@ -727,14 +787,13 @@ impl Render for ConnectView {
                     t.text3,
                 ))
             })
-            .when(sends_in_the_clear(&self.server.read(cx).text()), |d| d.child(clear_text_warning(&t)))
+            .when(sends_in_the_clear(&self.check.server.read(cx).text()), |d| d.child(clear_text_warning(&t)))
             .child(
-                div()
-                    .id("remember")
+                pressable("remember", None, &t)
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .cursor_pointer()
+                    .rounded(px(radius::INNER))
                     .child(switch(self.remember, &t))
                     .child(body(tr!("Remember me on this computer", "Lembrar de mim neste computador"), t.text2))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -748,22 +807,7 @@ impl Render for ConnectView {
                     t.text3,
                 ))
             })
-            .when_some(self.error.clone(), |d, e| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap(px(10.))
-                        .px(px(12.))
-                        .py(px(10.))
-                        .rounded(px(radius::CONTROL))
-                        .bg(t.tint(t.critical))
-                        .border_1()
-                        .border_color(t.critical.opacity(0.4))
-                        .child(icon("warning", 16., t.critical))
-                        .child(body(e, t.text)),
-                )
-            })
+            .when_some(self.error.clone(), |d, e| d.child(callout(t.critical, Some("warning"), e, &t)))
             .child(
                 button(
                     "connect",
@@ -798,22 +842,19 @@ impl Render for ConnectView {
                         t.text3,
                     ))
                     .child(
-                        div()
-                            .id("mode")
-                            .cursor_pointer()
-                            .text_color(t.accent_text)
-                            .hover(|s| s.opacity(0.8))
-                            .child(caption(
-                                if register {
-                                    tr!("Sign in", "Entrar")
-                                } else if saved {
-                                    tr!("Sign out", "Sair da conta")
-                                } else {
-                                    tr!("Create one", "Criar uma")
-                                },
-                                t.accent_text,
-                            ))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                        link(
+                            "mode",
+                            if register {
+                                tr!("Sign in", "Entrar")
+                            } else if saved {
+                                tr!("Sign out", "Sair da conta")
+                            } else {
+                                tr!("Create one", "Criar uma")
+                            },
+                            t.accent_text,
+                            &t,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
                                 if saved {
                                     this.forget(cx);
                                 } else {
@@ -902,8 +943,7 @@ pub struct Me {
 pub struct AddServer {
     focus: FocusHandle,
     kind: Adding,
-    server: Entity<TextField>,
-    door: Entity<TextField>,
+    check: ServerCheck,
     nickname: Entity<TextField>,
     password: Entity<TextField>,
     confirm: Entity<TextField>,
@@ -913,12 +953,6 @@ pub struct AddServer {
     mode: Mode,
     busy: bool,
     error: Option<String>,
-    health: Option<Health>,
-    /// A probe answered for the address as typed, so a silent one reads as "nothing there".
-    probed: bool,
-    probe: Task<()>,
-    /// As `ConnectView::door_checked`.
-    door_checked: Option<(String, String)>,
 }
 
 impl EventEmitter<ConnectEvent> for AddServer {}
@@ -926,8 +960,8 @@ impl EventEmitter<Dismiss> for AddServer {}
 
 impl Focusable for AddServer {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        let first = if self.server.read(cx).text().trim().is_empty() {
-            &self.server
+        let first = if self.check.server.read(cx).text().trim().is_empty() {
+            &self.check.server
         } else if self.me.is_none() && self.nickname.read(cx).text().trim().is_empty() {
             &self.nickname
         } else {
@@ -951,12 +985,12 @@ impl AddServer {
                 TextFieldEvent::Submit => this.submit(cx),
                 TextFieldEvent::Changed => {
                     this.error = None;
-                    if *f == this.server && this.take_invite(cx) {
+                    if *f == this.check.server && this.take_invite(cx) {
                         return;
                     }
-                    // The address only: see `ConnectView::new`.
-                    if *f == this.server {
-                        this.probe(cx);
+                    // The address only (`ServerCheck`).
+                    if *f == this.check.server {
+                        probe(this, cx);
                     }
                     cx.notify();
                 }
@@ -976,8 +1010,7 @@ impl AddServer {
         let mut this = AddServer {
             focus: cx.focus_handle(),
             kind,
-            server,
-            door,
+            check: ServerCheck::new(server, door),
             nickname,
             password,
             confirm,
@@ -986,20 +1019,16 @@ impl AddServer {
             mode: Mode::SignIn,
             busy: false,
             error: None,
-            health: None,
-            probed: false,
-            probe: Task::ready(()),
-            door_checked: None,
         };
-        let door_focus = this.door.focus_handle(cx);
-        cx.on_blur(&door_focus, window, |this: &mut AddServer, _, cx| this.check_door(cx)).detach();
+        let door_focus = this.check.door.focus_handle(cx);
+        cx.on_blur(&door_focus, window, |this: &mut AddServer, _, cx| check_door(this, false, cx)).detach();
         this.set_mode(if kind == Adding::NewAccount { Mode::Register } else { Mode::SignIn }, cx);
         // The account in use, with the password kept for it: nothing to type but the address.
         if let Some(me) = &this.me {
             let kept = prefs(cx).kept_password(&me.username).to_string();
             this.password.update(cx, |f, cx| f.set_saved_text(&kept, cx));
         }
-        this.probe(cx);
+        probe(&mut this, cx);
         this
     }
 
@@ -1018,62 +1047,18 @@ impl AddServer {
         cx.notify();
     }
 
-    fn probe(&mut self, cx: &mut Context<Self>) {
-        let server = self.server.read(cx).text().trim().to_string();
-        self.probed = false;
-        if server.is_empty() {
-            self.health = None;
-            self.probe = Task::ready(());
-            return;
-        }
-        self.probe = probe(server, None, TYPING_PAUSE, cx, |this: &mut AddServer, got, cx| {
-            let health = got.ok();
-            if no_accounts(&health) {
-                this.set_mode(Mode::Register, cx);
-            }
-            this.health = health;
-            this.probed = true;
-            cx.notify();
-        });
-    }
-
-    /// As `ConnectView::take_invite`. The account is a new one there unless this adds a server
+    /// An invite link pasted as the address: an account is made there unless this adds a server
     /// for the account in use, which signs in (or is made) with the password kept for it.
     fn take_invite(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(invite) = Invite::parse(&self.server.read(cx).text()) else { return false };
-        self.server.update(cx, |f, cx| f.set_text(&invite.server, cx));
-        self.door.update(cx, |f, cx| f.set_text(&invite.password, cx));
+        if !self.check.take_invite(cx) {
+            return false;
+        }
         if self.me.is_none() {
             self.set_mode(Mode::Register, cx);
         }
-        self.probe(cx);
+        look_up(self, cx);
         cx.notify();
         true
-    }
-
-    /// As `ConnectView::check_door`: once the server password's box is left.
-    fn check_door(&mut self, cx: &mut Context<Self>) {
-        let server = self.server.read(cx).text().trim().to_string();
-        let door = self.door.read(cx).text();
-        let wanted = self.health.as_ref().is_some_and(|h| h.password_required);
-        let checked = (server.clone(), door.clone());
-        if server.is_empty() || door.is_empty() || !wanted || self.door_checked.as_ref() == Some(&checked) {
-            return;
-        }
-        self.door_checked = Some(checked);
-        self.probe = probe(server, Some(door), Duration::ZERO, cx, |this: &mut AddServer, got, cx| {
-            if let Some(why) = door_said(&got) {
-                this.error = Some(why);
-            }
-            if let Ok(h) = got {
-                if no_accounts(&Some(h.clone())) {
-                    this.set_mode(Mode::Register, cx);
-                }
-                this.health = Some(h);
-                this.probed = true;
-            }
-            cx.notify();
-        });
     }
 
     /// Shows the name field, filled with the name in use, to sign in as someone else.
@@ -1092,8 +1077,8 @@ impl AddServer {
         if self.busy {
             return;
         }
-        let server = self.server.read(cx).text().trim().to_string();
-        let door = self.door.read(cx).text();
+        let server = self.check.server.read(cx).text().trim().to_string();
+        let door = self.check.door.read(cx).text();
         let typed = self.nickname.read(cx).text();
         let nickname = self.me.as_ref().map_or(typed.as_str(), |me| &me.username).to_lowercase().split_whitespace().collect::<String>();
         let password = self.password.read(cx).text();
@@ -1146,7 +1131,7 @@ impl AddServer {
                             if h.has_accounts == Some(false) {
                                 this.set_mode(Mode::Register, cx);
                             }
-                            this.health = Some(h);
+                            this.check.health = Some(h);
                         }
                         // It was the kept one and did not do: this server wants its own.
                         if or_create && wrong_password {
@@ -1208,12 +1193,12 @@ impl AddServer {
         let row = |dot: gpui::Hsla, text: String, color: gpui::Hsla| {
             div().flex().items_center().gap(px(8.)).child(status_dot(dot, false)).child(caption(text, color))
         };
-        match &self.health {
+        match &self.check.health {
             Some(h) => {
                 let name = h.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| "Harmony".into());
                 Some(row(t.success, name, t.text2))
             }
-            None if self.probed => {
+            None if self.check.probed => {
                 Some(row(t.text3, tr!("No server answered there yet.", "Nenhum servidor respondeu aí ainda.").into(), t.text3))
             }
             None => None,
@@ -1238,14 +1223,10 @@ impl AddServer {
                         if register { tr!("Create an account as", "Criar conta como") } else { tr!("Sign in as", "Entrar como") },
                         t.text3,
                     ))
-                    .child(div().truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(me.username.clone())),
+                    .child(div().truncate().text_size(px(text::BODY.0)).font_weight(FontWeight::SEMIBOLD).child(me.username.clone())),
             )
             .child(
-                div()
-                    .id("add-other-name")
-                    .cursor_pointer()
-                    .hover(|s| s.opacity(0.8))
-                    .child(caption(tr!("Use another name", "Usar outro nome"), t.accent_text))
+                link("add-other-name", tr!("Use another name", "Usar outro nome"), t.accent_text, t)
                     .on_click(cx.listener(|this, _, window, cx| this.other_name(window, cx))),
             )
     }
@@ -1255,11 +1236,9 @@ impl Render for AddServer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = current();
         let register = self.mode == Mode::Register;
-        let needs_owner = self.health.as_ref().is_some_and(|h| h.needs_owner);
-        let door_needed = self.health.as_ref().is_some_and(|h| h.password_required);
-        let field = |label_text: &'static str, f: &Entity<TextField>, t: &Theme| {
-            div().flex().flex_col().gap(px(6.)).child(label(label_text, t)).child(f.clone())
-        };
+        let needs_owner = self.check.health.as_ref().is_some_and(|h| h.needs_owner);
+        let door_needed = self.check.health.as_ref().is_some_and(|h| h.password_required);
+        let field = text_field;
         let who = match &self.me {
             Some(me) => self.signing_as(me, &t, cx),
             None => field(tr!("Username", "Nome de usuário"), &self.nickname, &t),
@@ -1275,10 +1254,10 @@ impl Render for AddServer {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(field(tr!("Server address", "Endereço do servidor"), &self.server, &t))
+                    .child(field(tr!("Server address", "Endereço do servidor"), &self.check.server, &t))
                     .children(self.found(&t)),
             )
-            .when(door_needed, |d| d.child(field(tr!("Server password", "Senha do servidor"), &self.door, &t)))
+            .when(door_needed, |d| d.child(field(tr!("Server password", "Senha do servidor"), &self.check.door, &t)))
             .child(div().h(px(1.)).bg(t.stroke))
             .child(who)
             .child(field(tr!("Password", "Senha"), &self.password, &t))
@@ -1292,31 +1271,29 @@ impl Render for AddServer {
                     t.text3,
                 ))
             })
-            .when(no_accounts(&self.health), |d| {
+            .when(no_accounts(&self.check.health), |d| {
                 d.child(caption(
                     tr!("This server has no accounts yet, so yours will be the first.", "Este servidor ainda não tem contas, então a sua vai ser a primeira."),
                     t.text3,
                 ))
             })
-            .when(sends_in_the_clear(&self.server.read(cx).text()), |d| d.child(clear_text_warning(&t)))
+            .when(sends_in_the_clear(&self.check.server.read(cx).text()), |d| d.child(clear_text_warning(&t)))
             .when_some(self.error.clone(), |d, e| {
                 d.child(div().flex().items_start().gap(px(8.)).child(icon("warning", 15., t.critical)).child(caption(e, t.critical)))
             })
-            .when(!no_accounts(&self.health), |d| {
+            .when(!no_accounts(&self.check.health), |d| {
                 d.child(
-                    div()
-                        .id("add-mode")
-                        .cursor_pointer()
-                        .hover(|s| s.opacity(0.8))
-                        .child(caption(
-                            if register {
-                                tr!("I have an account on this server", "Já tenho conta neste servidor")
-                            } else {
-                                tr!("Create an account on this server", "Criar uma conta neste servidor")
-                            },
-                            t.accent,
-                        ))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                    link(
+                        "add-mode",
+                        if register {
+                            tr!("I have an account on this server", "Já tenho conta neste servidor")
+                        } else {
+                            tr!("Create an account on this server", "Criar uma conta neste servidor")
+                        },
+                        t.accent,
+                        &t,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
                             this.error = None;
                             this.set_mode(if register { Mode::SignIn } else { Mode::Register }, cx);
                         })),

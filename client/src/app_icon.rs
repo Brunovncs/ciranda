@@ -2,31 +2,33 @@
 //! Discord's app icons do: Ciranda's five bars on the theme's own picture. Drawn here as SVG on a
 //! 256 grid; `crate::tray` puts it on the window, the taskbar and the notification area.
 
+use crate::theme::Scene;
 use std::fmt::Write;
 
-/// Every icon: the name settings store (empty for Ciranda's own) and the one people see.
+/// Every icon: the name settings store (empty for Ciranda's own, a colour theme's key for its
+/// own) and the one people see.
 pub fn all() -> [(&'static str, &'static str); 8] {
-    let [a, b, c, d, e, f, g] = crate::theme::scenes();
+    let [a, b, c, d, e, f, g] = Scene::ALL.map(|s| (s.key(), s.title()));
     [("", "Ciranda"), a, b, c, d, e, f, g]
 }
 
 /// The icon `key` names, or None for one this version does not know.
 pub fn svg(key: &str) -> Option<String> {
-    let body = match key {
-        "" => format!("{}{}", fill(&[(0x5b8cff, 0.), (0xa78bfa, 1.)], (0., 0., 1., 1.)), bars(&Bars::default())),
-        "vicecity" => vice_city(),
-        "middleearth" => middle_earth(),
-        "bullworth" => bullworth(),
-        "division" => division(),
-        "blocks" => blocks(),
-        "nightcity" => night_city(),
-        "outerwilds" => outer_wilds(),
-        _ => return None,
+    let scene = if key.is_empty() { None } else { Some(Scene::from_key(key)?) };
+    let body = match scene {
+        None => format!("{}{}", fill(&[(0x5b8cff, 0.), (0xa78bfa, 1.)], (0., 0., 1., 1.)), bars(&Bars::default())),
+        Some(Scene::ViceCity) => vice_city(),
+        Some(Scene::MiddleEarth) => middle_earth(),
+        Some(Scene::Bullworth) => bullworth(),
+        Some(Scene::Division) => division(),
+        Some(Scene::Blocks) => blocks(),
+        Some(Scene::NightCity) => night_city(),
+        Some(Scene::OuterWilds) => outer_wilds(),
     };
-    let tile = match key {
-        "blocks" => r#"<rect width="256" height="256" rx="28"/>"#.to_string(),
+    let tile = match scene {
+        Some(Scene::Blocks) => r#"<rect width="256" height="256" rx="28"/>"#.to_string(),
         // The game's panels: corners cut, not rounded.
-        "nightcity" => r#"<path d="M52 0H256V204L204 256H0V52Z"/>"#.to_string(),
+        Some(Scene::NightCity) => r#"<path d="M52 0H256V204L204 256H0V52Z"/>"#.to_string(),
         _ => r#"<rect width="256" height="256" rx="56"/>"#.to_string(),
     };
     Some(format!(

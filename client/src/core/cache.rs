@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex as AsyncMutex;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -57,6 +57,15 @@ fn budget(mb: u64) -> u64 {
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// How often the shared cache's index goes to disk when a file came or went.
+const FLUSH_EVERY: Duration = Duration::from_secs(2);
+
+/// Runs the disk work (and the hashing that goes with it) on the network runtime's blocking
+/// threads: its few workers also keep every socket going, and a slow disk must not hold them up.
+async fn off_runtime<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    super::runtime().spawn_blocking(work).await.expect("cache work panicked")
 }
 
 /// Takes a hash out of the in-flight map when its download ends, however it ends.
@@ -120,6 +129,9 @@ impl Cache {
 
     /// The cache every server shares, opened the first time it is asked for: a second one over the
     /// same files would have two indexes overwriting each other. Later calls only move the budget.
+    ///
+    /// Its index goes to disk every few seconds, so a crash loses little: one timer for every
+    /// session using it.
     pub fn shared(budget_mb: u64) -> Cache {
         static SHARED: OnceLock<Cache> = OnceLock::new();
         let cache = SHARED.get_or_init(|| {
@@ -127,7 +139,16 @@ impl Cache {
             if let Some(old) = old {
                 move_out(&old, &dir);
             }
-            Cache::open(dir, budget_mb)
+            let cache = Cache::open(dir, budget_mb);
+            let c = cache.clone();
+            super::runtime().spawn(async move {
+                loop {
+                    tokio::time::sleep(FLUSH_EVERY).await;
+                    let c = c.clone();
+                    off_runtime(move || c.flush()).await;
+                }
+            });
+            cache
         });
         cache.inner.lock().budget = budget(budget_mb);
         cache.clone()
@@ -144,34 +165,47 @@ impl Cache {
         F: Future<Output = Result<(Vec<u8>, String), ApiError>>,
     {
         if !is_hash(hash) {
-            return Err(ApiError {
-                status: 0,
-                code: ErrorCode::BadHash,
-                message: tr!("Not a file name.", "Não é um nome de arquivo.").into(),
-                body: Default::default(),
-            });
+            return Err(ApiError::local(ErrorCode::BadHash, tr!("Not a file name.", "Não é um nome de arquivo.")));
         }
-        if let Some(hit) = self.read(hash) {
+        if let Some(hit) = self.lookup(hash).await {
             return Ok(hit);
         }
         let lock = self.flights.lock().entry(hash.to_string()).or_default().clone();
         let _flight = Flight { flights: &self.flights, hash, lock: lock.clone() };
         let _guard = lock.lock().await;
-        if let Some(hit) = self.read(hash) {
+        if let Some(hit) = self.lookup(hash).await {
             return Ok(hit);
         }
         let (bytes, ct) = download().await?;
-        let got = hex::encode(Sha256::digest(&bytes));
-        if got != hash {
-            return Err(ApiError {
-                status: 0,
-                code: ErrorCode::Corrupt,
-                message: tr!("The file arrived damaged.", "O arquivo chegou corrompido.").into(),
-                body: Default::default(),
-            });
-        }
-        self.write(hash, &bytes, &ct);
-        Ok((Arc::new(bytes), ct))
+        let (cache, hash) = (self.clone(), hash.to_string());
+        off_runtime(move || {
+            if hex::encode(Sha256::digest(&bytes)) != hash {
+                return Err(ApiError::local(ErrorCode::Corrupt, tr!("The file arrived damaged.", "O arquivo chegou corrompido.")));
+            }
+            cache.write(&hash, &bytes, &ct);
+            Ok((Arc::new(bytes), ct))
+        })
+        .await
+    }
+
+    /// As `read`, on a blocking thread.
+    pub async fn lookup(&self, hash: &str) -> Option<(Arc<Vec<u8>>, String)> {
+        let (cache, hash) = (self.clone(), hash.to_string());
+        off_runtime(move || cache.read(&hash)).await
+    }
+
+    /// As `insert`, on a blocking thread. The bytes come back, for whatever sends them next.
+    pub async fn put<B>(&self, bytes: B, content_type: &str) -> B
+    where
+        B: std::ops::Deref + Send + 'static,
+        B::Target: AsRef<[u8]>,
+    {
+        let (cache, content_type) = (self.clone(), content_type.to_string());
+        off_runtime(move || {
+            cache.insert((*bytes).as_ref(), &content_type);
+            bytes
+        })
+        .await
     }
 
     pub fn read(&self, hash: &str) -> Option<(Arc<Vec<u8>>, String)> {

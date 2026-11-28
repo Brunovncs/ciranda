@@ -1,16 +1,12 @@
-//! The notification-area icon, and one Ciranda at a time. While the icon is there, closing the
-//! window only hides it: the session and any call go on, a click on the icon brings the window
-//! back and its menu quits for real. As in OpenController, starting Ciranda again shows the
-//! running copy's window instead; "one" is per settings folder, so copies started with their own
-//! `CIRANDA_DATA_DIR` still run side by side.
+//! The notification-area icon. While it is there, closing the window only hides it: the session
+//! and any call go on, a click on the icon brings the window back and its menu quits for real.
 //!
 //! Plain Win32. The icon lives on a thread of its own with a hidden window for the shell's
 //! messages, so its menu, which runs a modal loop until it closes, never holds up the window.
-//! Elsewhere than Windows there is no icon and closing the window quits; one Ciranda at a time
-//! holds there too.
+//! Elsewhere than Windows there is no icon and closing the window quits.
 //!
-//! In a call the icon says how you are in it, as Discord's does, and the window's thumbnail on the
-//! taskbar gets buttons to mute, deafen and leave (`set_thumbs`), so neither needs the window.
+//! In a call the icon says how you are in it, as Discord's does. The window's own place on the
+//! taskbar is `crate::taskbar`'s, and one Ciranda at a time is `crate::instance`'s.
 
 /// What the icon, the taskbar's buttons and a second start ask of the window.
 pub enum Event {
@@ -70,33 +66,11 @@ impl Look {
     }
 }
 
-/// The thumbnail's buttons in a call: mute, deafen, disconnect.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Thumbs {
-    pub muted: bool,
-    pub deafened: bool,
-    /// The taskbar is dark, so the buttons are drawn light.
-    pub dark: bool,
-}
-
-impl Thumbs {
-    /// Each button's picture and colour. One that is "on" (muted, deafened) is red on either
-    /// taskbar, as the window's own mute button is.
-    fn pictures(self) -> [(&'static str, &'static str); 3] {
-        let ink = if self.dark { pictures::INK_DARK } else { pictures::INK_LIGHT };
-        [
-            if self.muted { ("mic-off", pictures::RED) } else { ("mic", ink) },
-            if self.deafened { ("headphones-off", pictures::RED) } else { ("headphones", ink) },
-            ("phone-off", ink),
-        ]
-    }
-}
-
 /// The pictures the icon and the buttons show, made here as SVG and drawn by GPUI's own SVG
 /// renderer at the size the system asks for. The tile is the app icon's, recoloured: five bars,
 /// drawn thicker than the icon's so they still read at 16 px.
 #[cfg_attr(not(windows), allow(dead_code))]
-mod pictures {
+pub(crate) mod pictures {
     use super::Look;
 
     pub const GREY: &str = "#80848e";
@@ -170,37 +144,31 @@ mod pictures {
     }
 }
 
-pub use platform::{
-    Instance, Tray, dark_taskbar, flash_window, forget_thumbs, hide_window, hook_taskbar, is_minimized, quit_running, set_app_icon,
-    set_thumbs, show_window,
-};
+pub use platform::{Tray, set_app_icon};
+#[cfg(windows)]
+pub(crate) use platform::{make_icon, small_icon};
 
 #[cfg(windows)]
 mod platform {
-    use super::{Event, Look, Menu, Thumbs, pictures};
+    use super::{Event, Look, Menu, pictures};
+    use crate::win32::{fill, wide};
     use parking_lot::Mutex;
-    use sha2::{Digest, Sha256};
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
-    use std::path::Path;
     use std::sync::OnceLock;
     use std::time::{Duration, Instant};
-    use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WAIT_ABANDONED, WAIT_OBJECT_0, WPARAM};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::System::Threading::{
-        CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, OpenMutexW, ReleaseMutex, SYNCHRONIZATION_SYNCHRONIZE,
-        SetEvent, WaitForMultipleObjects, WaitForSingleObject,
-    };
     use windows::Win32::UI::Shell::{
         NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
         NIN_BALLOONUSERCLICK, NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        ASFW_ANY, AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-        DispatchMessageW, GetMessageW, GetSystemMetrics, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, MENU_ITEM_FLAGS, MF_CHECKED,
-        MF_SEPARATOR, MF_STRING, MSG, PostMessageW, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SW_HIDE, SW_SHOW,
-        SetForegroundWindow, SetMenuDefaultItem, ShowWindowAsync, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
-        TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_MOUSEMOVE, WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, GetMessageW,
+        GetSystemMetrics, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, MENU_ITEM_FLAGS, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG,
+        PostMessageW, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow, SetMenuDefaultItem,
+        TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_MOUSEMOVE, WM_NULL,
+        WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use windows::core::{PCWSTR, w};
 
@@ -221,122 +189,6 @@ mod platform {
     const DEAFEN: usize = 3;
     const QUIT: usize = 4;
     const LEAVE: usize = 5;
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(Some(0)).collect()
-    }
-
-    /// Copies `s` into one of the shell's fixed buffers, cut to fit.
-    fn fill(buf: &mut [u16], s: &str) {
-        let room = buf.len() - 1;
-        let mut n = 0;
-        for (slot, unit) in buf.iter_mut().zip(s.encode_utf16().take(room)) {
-            *slot = unit;
-            n += 1;
-        }
-        buf[n] = 0;
-    }
-
-    /// The settings folder's claim: a mutex this (the main) thread holds until Ciranda exits,
-    /// and the events another start signals to have the window shown, or Ciranda quit.
-    pub struct Instance {
-        show: Option<isize>,
-        quit: Option<isize>,
-    }
-
-    /// `Local\Ciranda-<hash of the settings folder>`, the mutex's name; the events add a suffix.
-    fn instance_name(app: &str, data_dir: &Path) -> String {
-        let hash = hex::encode(Sha256::digest(data_dir.to_string_lossy().to_lowercase().as_bytes()));
-        format!(r"Local\{app}-{}", &hash[..16])
-    }
-
-    /// Asks the Ciranda running on this settings folder to quit, as its menu's Quit would, and
-    /// waits up to `timeout` for it to be gone; false when it is still there. The installer
-    /// runs this (`--quit`) before it replaces or removes the program.
-    pub fn quit_running(data_dir: &Path, timeout: Duration) -> bool {
-        let name = instance_name("Ciranda", data_dir);
-        let (mutex, quit) = (wide(&name), wide(&format!("{name}-quit")));
-        // SAFETY: plain Win32 calls with nul-terminated names that outlive them; every handle
-        // opened here is closed when the process exits, moments later.
-        unsafe {
-            let Ok(m) = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(mutex.as_ptr())) else { return true };
-            if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(quit.as_ptr())) {
-                let _ = SetEvent(ev);
-            }
-            let got = WaitForSingleObject(m, timeout.as_millis().min(u32::MAX as u128) as u32);
-            let gone = got == WAIT_OBJECT_0 || got == WAIT_ABANDONED;
-            if gone {
-                let _ = ReleaseMutex(m);
-            }
-            gone
-        }
-    }
-
-    impl Instance {
-        /// `None` when another Ciranda runs on this settings folder: it has been asked to show its
-        /// window and this one should exit. After an update restarts Ciranda (`wait`), the copy
-        /// being replaced is given time to finish quitting first.
-        pub fn claim(data_dir: &Path, wait: bool) -> Option<Instance> {
-            Instance::claim_as("Ciranda", data_dir, wait)
-        }
-
-        /// The claim a Harmony up to 4.1.1 holds on its folder, so the folder is moved only once
-        /// that copy has quit: after the update to Ciranda it is still quitting as this one starts.
-        pub fn claim_legacy(data_dir: &Path, wait: bool) -> Option<Instance> {
-            Instance::claim_as("Harmony", data_dir, wait)
-        }
-
-        fn claim_as(app: &str, data_dir: &Path, wait: bool) -> Option<Instance> {
-            let name = instance_name(app, data_dir);
-            let (mutex, show, quit) = (wide(&name), wide(&format!("{name}-show")), wide(&format!("{name}-quit")));
-            // SAFETY: plain Win32 calls with nul-terminated names that outlive them. The handles
-            // stay open for the life of the process.
-            unsafe {
-                let Ok(m) = CreateMutexW(None, false, PCWSTR(mutex.as_ptr())) else {
-                    log::warn!("single instance: no mutex, running anyway");
-                    return Some(Instance { show: None, quit: None });
-                };
-                // An abandoned mutex is one whose holder exited without letting go: it is ours.
-                let got = WaitForSingleObject(m, if wait { 15_000 } else { 0 });
-                if got != WAIT_OBJECT_0 && got != WAIT_ABANDONED {
-                    if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(show.as_ptr())) {
-                        // The running copy may take the foreground, which this start has from the
-                        // click that launched it.
-                        let _ = AllowSetForegroundWindow(ASFW_ANY);
-                        let _ = SetEvent(ev);
-                    }
-                    return None;
-                }
-                let event = |name: &[u16]| CreateEventW(None, false, false, PCWSTR(name.as_ptr())).ok().map(|h| h.0 as isize);
-                Some(Instance { show: event(&show), quit: event(&quit) })
-            }
-        }
-
-        /// Sends `Event::Open` each time another start asks for the window, and `Event::Quit`
-        /// when `--quit` asks Ciranda to go.
-        pub fn on_show(&self, events: async_channel::Sender<Event>) {
-            // Each event, and whether it is the one asking to quit.
-            let events_of: Vec<(isize, bool)> =
-                [(self.show, false), (self.quit, true)].into_iter().filter_map(|(h, q)| Some((h?, q))).collect();
-            if events_of.is_empty() {
-                return;
-            }
-            let spawned = std::thread::Builder::new().name("ciranda-instance".into()).spawn(move || {
-                let handles: Vec<HANDLE> = events_of.iter().map(|&(h, _)| HANDLE(h as _)).collect();
-                loop {
-                    // SAFETY: the events stay open for the life of the process.
-                    let got = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
-                    let Some(&(_, quit)) = events_of.get(got.0.wrapping_sub(WAIT_OBJECT_0.0) as usize) else { break };
-                    if events.send_blocking(if quit { Event::Quit } else { Event::Open }).is_err() {
-                        break;
-                    }
-                }
-            });
-            if spawned.is_err() {
-                log::warn!("single instance: no thread to hear other starts");
-            }
-        }
-    }
 
     /// What the window asked for last, read by the icon's thread when the message saying so
     /// arrives.
@@ -368,13 +220,13 @@ mod platform {
     }
 
     /// The notification area's icon size: 16 px at 100%, more on a denser screen.
-    fn small_icon() -> i32 {
+    pub(crate) fn small_icon() -> i32 {
         // SAFETY: a plain query.
         unsafe { GetSystemMetrics(SM_CXSMICON) }
     }
 
     /// An icon from `paint`'s pixels, `size` square; 0 when Windows would not make it.
-    fn make_icon(bgra: &[u8], size: i32) -> isize {
+    pub(crate) fn make_icon(bgra: &[u8], size: i32) -> isize {
         use windows::Win32::Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,
         };
@@ -560,42 +412,6 @@ mod platform {
         }
     }
 
-    pub fn hide_window(hwnd: isize) {
-        // SAFETY: asynchronous, so the window's own procedure does not run inside the caller's
-        // update of the app.
-        unsafe {
-            let _ = ShowWindowAsync(HWND(hwnd as _), SW_HIDE);
-        }
-    }
-
-    pub fn show_window(hwnd: isize) {
-        // SAFETY: as in `hide_window`.
-        unsafe {
-            let _ = ShowWindowAsync(HWND(hwnd as _), SW_SHOW);
-        }
-    }
-
-    pub fn is_minimized(hwnd: isize) -> bool {
-        // SAFETY: a plain query; a window that is gone answers false.
-        unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(HWND(hwnd as _)).as_bool() }
-    }
-
-    /// Flashes the window's taskbar button until it is brought to the front, as a call should.
-    pub fn flash_window(hwnd: isize) {
-        use windows::Win32::UI::WindowsAndMessaging::{FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO, FlashWindowEx};
-        let info = FLASHWINFO {
-            cbSize: size_of::<FLASHWINFO>() as u32,
-            hwnd: HWND(hwnd as _),
-            dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG,
-            uCount: 0,
-            dwTimeout: 0,
-        };
-        // SAFETY: `info` is a complete FLASHWINFO for this window, read during the call only.
-        unsafe {
-            let _ = FlashWindowEx(&info);
-        }
-    }
-
     fn data(hwnd: HWND) -> NOTIFYICONDATAW {
         NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: ICON_ID, ..Default::default() }
     }
@@ -774,327 +590,13 @@ mod platform {
             let _ = s.events.try_send(event);
         }
     }
-
-    /// What the window's own procedure is told before GPUI's: the thumbnail's buttons and the
-    /// taskbar's news. Set once, from the main thread, which owns the window.
-    struct Hook {
-        events: async_channel::Sender<Event>,
-        /// "TaskbarButtonCreated", sent when the window gets a taskbar button: at first, after
-        /// being hidden in the tray, and when Explorer starts again.
-        created: u32,
-    }
-
-    static HOOK: OnceLock<Hook> = OnceLock::new();
-    const HOOK_ID: usize = 0xC1DA;
-    /// The thumbnail's buttons, by id.
-    const THUMB_MUTE: u32 = 1;
-    const THUMB_DEAFEN: u32 = 2;
-    const THUMB_LEAVE: u32 = 3;
-
-    thread_local! {
-        // On the main thread, the window's: the taskbar's COM object lives in its apartment.
-        static TASKBAR: RefCell<Option<windows::Win32::UI::Shell::ITaskbarList3>> = const { RefCell::new(None) };
-        /// The buttons are on the window's taskbar button, so changing them is an update. A
-        /// taskbar button has them added once, and a new button has none.
-        static THUMBS_ADDED: Cell<bool> = const { Cell::new(false) };
-        /// Each button picture, by icon and colour, drawn once.
-        static BUTTON_ICONS: RefCell<HashMap<(&'static str, &'static str), isize>> = RefCell::new(HashMap::new());
-    }
-
-    /// Hears the thumbnail's buttons on the window `hwnd`. On the main thread, before its message
-    /// loop next runs, so the first "TaskbarButtonCreated" is not missed.
-    pub fn hook_taskbar(hwnd: isize, events: async_channel::Sender<Event>) {
-        use windows::Win32::UI::Shell::SetWindowSubclass;
-        // SAFETY: the window is this thread's, and `subclass` stays valid for the process.
-        unsafe {
-            let created = RegisterWindowMessageW(w!("TaskbarButtonCreated"));
-            if HOOK.set(Hook { events, created }).is_err() {
-                return;
-            }
-            if !SetWindowSubclass(HWND(hwnd as _), Some(subclass), HOOK_ID, 0).as_bool() {
-                log::warn!("taskbar: no hook on the window, so no thumbnail buttons");
-            }
-        }
-    }
-
-    unsafe extern "system" fn subclass(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _: usize, _: usize) -> LRESULT {
-        use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, THBN_CLICKED};
-        use windows::Win32::UI::WindowsAndMessaging::{WM_COMMAND, WM_NCDESTROY, WM_SETTINGCHANGE};
-        if msg == WM_NCDESTROY {
-            // SAFETY: the window's last message; the hook goes before the window does.
-            unsafe {
-                let _ = RemoveWindowSubclass(hwnd, Some(subclass), HOOK_ID);
-            }
-        } else if let Some(h) = HOOK.get() {
-            // Only sent on: what they ask for is done on the app's next turn, never in here.
-            let send = |e| {
-                let _ = h.events.try_send(e);
-            };
-            if msg == h.created {
-                THUMBS_ADDED.set(false);
-                send(Event::Taskbar);
-            } else if msg == WM_COMMAND && (wparam.0 >> 16) & 0xFFFF == THBN_CLICKED as usize {
-                let event = match (wparam.0 & 0xFFFF) as u32 {
-                    THUMB_MUTE => Some(Event::Mute),
-                    THUMB_DEAFEN => Some(Event::Deafen),
-                    THUMB_LEAVE => Some(Event::Leave),
-                    _ => None,
-                };
-                if let Some(e) = event {
-                    send(e);
-                    return LRESULT(0);
-                }
-            } else if msg == WM_SETTINGCHANGE && lparam.0 != 0 {
-                // SAFETY: with this message, a non-null lParam is the setting's nul-terminated name.
-                if unsafe { PCWSTR(lparam.0 as *const u16).to_string() }.is_ok_and(|s| s == "ImmersiveColorSet") {
-                    send(Event::Taskbar);
-                }
-            }
-        }
-        // SAFETY: passes the message on to GPUI's own procedure, unchanged.
-        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
-    }
-
-    /// Whether the taskbar is dark, which Windows can set apart from the apps' own theme.
-    pub fn dark_taskbar() -> bool {
-        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
-        let (key, value) = (wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), wide("SystemUsesLightTheme"));
-        let (mut light, mut len) = (0u32, size_of::<u32>() as u32);
-        // SAFETY: `light` takes the DWORD, of the size `len` says.
-        let ok = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                key.as_ptr(),
-                value.as_ptr(),
-                RRF_RT_REG_DWORD,
-                std::ptr::null_mut(),
-                (&raw mut light).cast(),
-                &mut len,
-            )
-        };
-        ok != 0 || light == 0
-    }
-
-    /// The next `set_thumbs` adds the buttons rather than changing them: the window is shown
-    /// again, on a new taskbar button.
-    pub fn forget_thumbs() {
-        THUMBS_ADDED.set(false);
-    }
-
-    fn button_icon(name: &'static str, color: &'static str) -> HICON {
-        let icon = BUTTON_ICONS.with(|icons| {
-            *icons.borrow_mut().entry((name, color)).or_insert_with(|| {
-                let size = small_icon();
-                pictures::paint(&pictures::button_svg(name, color), size as u32).map_or(0, |px| make_icon(&px, size))
-            })
-        });
-        HICON(icon as _)
-    }
-
-    /// Puts the thumbnail's buttons on as `thumbs` says, or hides them outside a call (a taskbar
-    /// button keeps the buttons it was given). On the main thread, outside any update of the app:
-    /// the taskbar may call back into the window while this waits. False when it did not take
-    /// them, before the window has its taskbar button say, so the caller tries again.
-    pub fn set_thumbs(hwnd: isize, thumbs: Option<Thumbs>) -> bool {
-        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-        use windows::Win32::UI::Shell::{
-            ITaskbarList3, THB_FLAGS, THB_ICON, THB_TOOLTIP, THBF_ENABLED, THBF_HIDDEN, THUMBBUTTON, TaskbarList,
-        };
-        use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
-        let added = THUMBS_ADDED.get();
-        if thumbs.is_none() && !added {
-            return true;
-        }
-        let hwnd = HWND(hwnd as _);
-        // SAFETY: a plain query. Hidden in the tray, the window has no taskbar button; showing it
-        // makes a new one, which says so.
-        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
-            THUMBS_ADDED.set(false);
-            return false;
-        }
-        let list: Option<ITaskbarList3> = TASKBAR.with(|t| {
-            let mut t = t.borrow_mut();
-            if t.is_none() {
-                // SAFETY: COM is initialised on this thread (GPUI's OleInitialize).
-                *t = unsafe { CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER) }
-                    .ok()
-                    .filter(|l| unsafe { l.HrInit() }.is_ok());
-            }
-            t.clone()
-        });
-        let Some(list) = list else { return false };
-        let on = thumbs.unwrap_or(Thumbs { muted: false, deafened: false, dark: true });
-        let tips = [
-            if on.muted { tr!("Unmute", "Ativar microfone") } else { tr!("Mute", "Silenciar") },
-            if on.deafened { tr!("Undeafen", "Ativar o som") } else { tr!("Deafen", "Desativar o som") },
-            tr!("Disconnect", "Desconectar"),
-        ];
-        let ids = [THUMB_MUTE, THUMB_DEAFEN, THUMB_LEAVE];
-        let mut buttons = [THUMBBUTTON::default(); 3];
-        for (b, (((name, color), tip), id)) in buttons.iter_mut().zip(on.pictures().into_iter().zip(tips).zip(ids)) {
-            b.dwMask = THB_ICON | THB_TOOLTIP | THB_FLAGS;
-            b.iId = id;
-            b.hIcon = button_icon(name, color);
-            fill(&mut b.szTip, tip);
-            b.dwFlags = if thumbs.is_some() { THBF_ENABLED } else { THBF_HIDDEN };
-        }
-        // SAFETY: `buttons` are complete and outlive the calls. Each way is tried second when the
-        // first fails: a new taskbar button not heard of yet, or one that kept its buttons.
-        let done = unsafe {
-            if added {
-                list.ThumbBarUpdateButtons(hwnd, &buttons).or_else(|_| list.ThumbBarAddButtons(hwnd, &buttons))
-            } else {
-                list.ThumbBarAddButtons(hwnd, &buttons).or_else(|_| list.ThumbBarUpdateButtons(hwnd, &buttons))
-            }
-        };
-        match done {
-            Ok(()) => {
-                THUMBS_ADDED.set(true);
-                true
-            }
-            Err(e) => {
-                log::debug!("taskbar: the thumbnail's buttons were not taken yet ({e})");
-                THUMBS_ADDED.set(false);
-                false
-            }
-        }
-    }
 }
 
 #[cfg(not(windows))]
 mod platform {
-    use super::{Event, Look, Menu, Thumbs};
-    use std::path::Path;
-
-    pub fn hook_taskbar(_: isize, _: async_channel::Sender<Event>) {}
+    use super::{Event, Look, Menu};
 
     pub fn set_app_icon(_: Option<isize>, _: f32, _: Option<&Tray>, _: Option<String>) {}
-
-    pub fn set_thumbs(_: isize, _: Option<Thumbs>) -> bool {
-        true
-    }
-
-    pub fn forget_thumbs() {}
-
-    pub fn dark_taskbar() -> bool {
-        true
-    }
-
-    /// One Ciranda per settings folder, as on Windows: the copy that holds the lock on a file in
-    /// that folder is the one, and listens on a socket beside it; a start that can't take the
-    /// lock asks that copy, through the socket, to show its window and exits. The lock goes with
-    /// the process however it ends, so a crash leaves nothing to clear up, and two starts at the
-    /// same moment can't both take it.
-    pub struct Instance {
-        listener: Option<std::os::unix::net::UnixListener>,
-        /// Held until Ciranda exits.
-        _lock: Option<std::fs::File>,
-    }
-
-    const SOCKET: &str = "instance.sock";
-    const LOCK: &str = "instance.lock";
-
-    /// Says `what` to the copy listening on `dir`; false when none is.
-    fn tell(dir: &Path, what: &[u8]) -> bool {
-        use std::io::Write;
-        std::os::unix::net::UnixStream::connect(dir.join(SOCKET)).and_then(|mut s| s.write_all(what)).is_ok()
-    }
-
-    impl Instance {
-        /// `None` when another Ciranda runs on this settings folder: it has been asked to show its
-        /// window and this one should exit. After an update restarts Ciranda (`wait`), the copy
-        /// being replaced is given time to finish quitting first.
-        pub fn claim(data_dir: &Path, wait: bool) -> Option<Instance> {
-            use std::fs::TryLockError;
-            use std::os::unix::fs::OpenOptionsExt;
-            use std::time::{Duration, Instant};
-            let _ = crate::core::settings::create_private_dir(data_dir);
-            let path = data_dir.join(LOCK);
-            let lock = match std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(&path) {
-                Ok(lock) => lock,
-                Err(e) => {
-                    log::warn!("single instance: {}: {e}, running anyway", path.display());
-                    return Some(Instance::listen(data_dir, None));
-                }
-            };
-            // A copy holding the lock binds its socket straight after taking it; one that does
-            // not answer within this is stuck, and this start runs rather than never starting.
-            let deadline = Instant::now() + Duration::from_secs(if wait { 15 } else { 5 });
-            loop {
-                match lock.try_lock() {
-                    Ok(()) => return Some(Instance::listen(data_dir, Some(lock))),
-                    // A copy being replaced by an update is left to quit, not asked to show.
-                    Err(TryLockError::WouldBlock) if !wait && tell(data_dir, b"open") => return None,
-                    Err(TryLockError::WouldBlock) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
-                    Err(TryLockError::WouldBlock) if tell(data_dir, b"open") => return None,
-                    Err(TryLockError::WouldBlock) => {
-                        log::warn!("single instance: the copy holding {} does not answer, running anyway", path.display());
-                        return Some(Instance::listen(data_dir, None));
-                    }
-                    // A file system without locks.
-                    Err(TryLockError::Error(e)) => {
-                        log::warn!("single instance: {}: {e}, running anyway", path.display());
-                        return Some(Instance::listen(data_dir, None));
-                    }
-                }
-            }
-        }
-
-        /// Harmony never ran here: there is nothing to wait for.
-        pub fn claim_legacy(_: &Path, _: bool) -> Option<Instance> {
-            Some(Instance { listener: None, _lock: None })
-        }
-
-        /// Listens on the folder's socket, replacing one left by a copy that did not exit cleanly
-        /// (only the lock's holder gets here, so it is never a running copy's).
-        fn listen(data_dir: &Path, lock: Option<std::fs::File>) -> Instance {
-            let path = data_dir.join(SOCKET);
-            let _ = std::fs::remove_file(&path);
-            let listener = std::os::unix::net::UnixListener::bind(&path)
-                .inspect_err(|e| log::warn!("single instance: {}: {e}, running anyway", path.display()))
-                .ok();
-            Instance { listener, _lock: lock }
-        }
-
-        /// Sends `Event::Open` each time another start asks for the window, and `Event::Quit`
-        /// when `--quit` asks Ciranda to go.
-        pub fn on_show(&self, events: async_channel::Sender<Event>) {
-            let Some(listener) = self.listener.as_ref().and_then(|l| l.try_clone().ok()) else { return };
-            let spawned = std::thread::Builder::new().name("ciranda-instance".into()).spawn(move || {
-                use std::io::Read;
-                for stream in listener.incoming() {
-                    let mut what = Vec::new();
-                    // A start that is only waiting for this copy to go connects and says nothing.
-                    let Ok(_) = stream.and_then(|s| s.take(16).read_to_end(&mut what)) else { continue };
-                    if what.is_empty() {
-                        continue;
-                    }
-                    if events.send_blocking(if what == b"quit" { Event::Quit } else { Event::Open }).is_err() {
-                        break;
-                    }
-                }
-            });
-            if spawned.is_err() {
-                log::warn!("single instance: no thread to hear other starts");
-            }
-        }
-    }
-
-    /// Asks the Ciranda running on this settings folder to quit, and waits up to `timeout` for it
-    /// to be gone; false when it is still there.
-    pub fn quit_running(data_dir: &Path, timeout: std::time::Duration) -> bool {
-        if !tell(data_dir, b"quit") {
-            return true;
-        }
-        let deadline = std::time::Instant::now() + timeout;
-        while std::time::Instant::now() < deadline {
-            if std::os::unix::net::UnixStream::connect(data_dir.join(SOCKET)).is_err() {
-                return true;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        }
-        false
-    }
 
     pub struct Tray;
 
@@ -1113,16 +615,6 @@ mod platform {
 
         pub fn remove(&self) {}
     }
-
-    pub fn hide_window(_: isize) {}
-
-    pub fn show_window(_: isize) {}
-
-    pub fn flash_window(_: isize) {}
-
-    pub fn is_minimized(_: isize) -> bool {
-        false
-    }
 }
 
 #[cfg(test)]
@@ -1139,18 +631,6 @@ mod tests {
         assert_eq!(Look::of(call(true, false, true)), Look::Muted);
         assert_eq!(Look::of(call(true, true, false)), Look::Deafened);
         assert_eq!(Look::of(call(false, true, false)), Look::Deafened);
-    }
-
-    #[test]
-    fn a_button_that_is_on_is_red_on_either_taskbar() {
-        let t = |muted, deafened, dark| Thumbs { muted, deafened, dark }.pictures();
-        assert_eq!(
-            t(false, false, true),
-            [("mic", pictures::INK_DARK), ("headphones", pictures::INK_DARK), ("phone-off", pictures::INK_DARK)]
-        );
-        assert_eq!(t(true, false, false)[0], ("mic-off", pictures::RED));
-        assert_eq!(t(true, true, true)[1], ("headphones-off", pictures::RED));
-        assert_eq!(t(false, false, false)[2], ("phone-off", pictures::INK_LIGHT));
     }
 
     /// The pixel at `(x, y)` of a `size` square picture, as red, green, blue and alpha.

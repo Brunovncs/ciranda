@@ -182,7 +182,7 @@ impl Board {
     /// Starts a stroke of yours at `at` on `share`.
     pub fn begin(&mut self, session: Entity<Session>, share: Share, at: (f32, f32), cx: &mut Context<Self>) {
         self.end_stroke(cx);
-        let me = session.read(cx).me.id;
+        let me = session.read(cx).me().id;
         self.next_id = self.next_id.wrapping_add(1) & 0x7fff_ffff;
         let id = self.next_id;
         let now = Instant::now();
@@ -195,7 +195,7 @@ impl Board {
     pub fn extend(&mut self, at: (f32, f32), cx: &mut Context<Self>) {
         let Some(pen) = self.drawing.as_mut() else { return };
         let (share, id) = (pen.share, pen.id);
-        let me = pen.session.read(cx).me.id;
+        let me = pen.session.read(cx).me().id;
         if let Some(s) = self.strokes.iter_mut().find(|s| s.share == share && s.by == me && s.id == id) {
             if s.points.last().is_some_and(|l| (l.0 - at.0).abs() + (l.1 - at.1).abs() < 0.0015) {
                 return;
@@ -212,7 +212,7 @@ impl Board {
         let Some(pen) = self.drawing.as_mut() else { return };
         pen.ended = true;
         let (share, id) = (pen.share, pen.id);
-        let me = pen.session.read(cx).me.id;
+        let me = pen.session.read(cx).me().id;
         if let Some(s) = self.strokes.iter_mut().find(|s| s.share == share && s.by == me && s.id == id) {
             s.ended = Some(Instant::now());
         }
@@ -226,7 +226,7 @@ impl Board {
 
     /// Wipes `share`: everyone's strokes when it is yours, your own on someone else's.
     pub fn clear(&mut self, session: Entity<Session>, share: Share, mine: bool, cx: &mut Context<Self>) {
-        let me = session.read(cx).me.id;
+        let me = session.read(cx).me().id;
         self.strokes.retain(|s| s.share != share || (!mine && s.by != me));
         self.changed(cx);
         if self.refused {
@@ -266,7 +266,7 @@ impl Board {
             return None;
         }
         let points: Vec<u32> = pen.unsent.drain(..).flat_map(|(x, y)| [to_int(x), to_int(y)]).collect();
-        let me = pen.session.read(cx).me.id;
+        let me = pen.session.read(cx).me().id;
         let payload = pen.share.place.with(json!({
             "mid": pen.share.mid,
             "id": pen.id,

@@ -3,6 +3,7 @@
 
 mod account;
 mod admin;
+mod channel_actions;
 pub mod chat;
 mod composer;
 pub mod emoji_picker;
@@ -24,12 +25,13 @@ use super::Root;
 use crate::core::settings::HotkeyAction;
 use crate::core::types::*;
 use crate::media::audio::{Cue, MAX_GAIN};
-use crate::media::call::{Call, CallEvent, CallState};
+use crate::media::call::{Call, CallEvent, CallState, Ears};
 use crate::media::voice::{cue_volume, voice_cue, volume_of};
 use crate::prefs::{prefs, set_prefs};
 use crate::session::{Link, Session, SessionEvent};
-use crate::theme::{GUTTER, Theme, current, px, radius};
-use crate::ui::overlay::{self, Ask, Field};
+use crate::theme::{GUTTER, Theme, current, px, radius, text};
+use crate::ui::overlay::{self, Field, Prompt};
+use crate::ui::overlay::{Menu, MenuEntry};
 use crate::widgets::*;
 use chat::{ChatEvent, ChatView, Draft};
 use gpui::prelude::FluentBuilder;
@@ -38,7 +40,6 @@ use gpui::{
     KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, SharedString, SpringAnimation, SpringConfig,
     StatefulInteractiveElement, StyleRefinement, Styled, Subscription, WeakEntity, Window, div,
 };
-use sidebar::{Menu, MenuEntry};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -90,6 +91,8 @@ struct OpenChat {
 pub struct ServerView {
     pub session: Entity<Session>,
     root: WeakEntity<Root>,
+    /// The window it is drawn in, for what has to wait until an update is over to use it.
+    window: gpui::AnyWindowHandle,
     /// Kept behind another server for the call it holds (see `ui::backstage`): it looks after the
     /// call, and leaves the focus, the hotkeys and the chats to the server on screen.
     pub backstage: bool,
@@ -109,32 +112,23 @@ pub struct ServerView {
     call_subs: Vec<Subscription>,
     /// The "is calling you" dialog, while it rings.
     ringing: Option<Entity<private::Incoming>>,
-    pub focused_tile: Option<Entity<crate::media::video::Tile>>,
-    /// The stage's size as last laid out, which the tiles are sized to fit.
-    stage_size: std::rc::Rc<std::cell::Cell<gpui::Size<Pixels>>>,
-    /// The stream watched over the whole window, with the call's controls along the bottom.
-    pub theater: Option<Entity<crate::media::video::Tile>>,
-    /// When the pointer last moved over it: its controls hide once it rests.
-    theater_moved: std::time::Instant,
-    /// The pointer is on those controls, which keeps them up.
-    theater_bar_hover: bool,
-    /// Draws again when the controls are due to hide.
-    theater_wake: gpui::Task<()>,
-    /// The stream just left, drawn a moment longer over the window as it shrinks and fades
-    /// (the root draws it, so it covers the rail coming back too).
-    pub theater_leaving: Option<Entity<crate::media::video::Tile>>,
-    /// Lets go of it once it has faded.
-    theater_leave_wake: gpui::Task<()>,
+    /// The voice stage, and the stream watched over the whole window.
+    stage: Entity<stage::Stage>,
+    /// The year in review was offered, or there is none to offer: it is not looked for again.
+    retro_checked: bool,
+    /// Listens to the server of the background conversation in the middle, for it going.
+    away_sub: Option<Subscription>,
     /// Cirandinha's strip in the call's card, made for the call's player.
     music_strip: Option<Entity<music::MusicStrip>>,
     /// The pointer is on the connection dot, which opens to say what it means.
     link_hover: bool,
     /// When the last message tone played, so a burst of messages makes one sound.
     message_cue_at: Option<std::time::Instant>,
-    /// The drawings over each screen share tile, by tile.
-    ink_layers: HashMap<EntityId, Entity<crate::ui::ink::InkLayer>>,
-    /// The channel list draws again whenever this view is notified (the session, the call and
-    /// who speaks all notify it); the member list only when the session changes.
+    /// The bar along the top and the channel list draw again whenever this view is notified (the
+    /// session, the call and who speaks all notify it); the member list only when the session
+    /// changes. The call's card and your own strip under the channels are sized by what is in
+    /// them, which a view kept as drawn can't be, so they draw with this view.
+    topbar: Entity<Panel>,
     sidebar: Entity<Panel>,
     members: Entity<Panel>,
     focus: FocusHandle,
@@ -176,6 +170,15 @@ impl Render for Panel {
     }
 }
 
+/// `Session::fire`, for the buttons and menus, which hold the session rather than being in it.
+pub(super) fn fire<T, Fut>(session: &Entity<Session>, cx: &mut App, f: impl FnOnce(crate::core::api::Api) -> Fut)
+where
+    T: Send + 'static,
+    Fut: std::future::Future<Output = crate::core::api::Result<T>> + Send + 'static,
+{
+    session.update(cx, |s, cx| s.fire(cx, f));
+}
+
 /// Sends a request on the socket now and toasts it if the server turns it down, as
 /// `Session::call` does for HTTP.
 pub(crate) fn request(session: &Entity<Session>, kind: &'static str, payload: serde_json::Value, cx: &mut App) {
@@ -215,6 +218,8 @@ impl ServerView {
                 }
             }),
             cx.observe(&ink, |this, _, cx| this.sync_screen_ink(cx)),
+            // A server leaving the rail takes its conversations with it.
+            cx.observe_global::<crate::elsewhere::Elsewhere>(|this, cx| this.check_away(cx)),
         ];
         crate::media::voice::apply_mic_prefs(cx);
         crate::media::audio::audio().set_output(&prefs(cx).voice_output_id);
@@ -227,12 +232,15 @@ impl ServerView {
             }
         })
         .detach();
+        let topbar = Panel::new(&this, &this, |s, t, _, cx| s.render_topbar(t, cx).size_full().into_any_element(), cx);
         let sidebar = Panel::new(&this, &this, |s, t, w, cx| s.render_sidebar(t, w, cx).into_any_element(), cx);
+        let stage = cx.new(|cx| stage::Stage::new(&this, root.clone(), session.clone(), cx));
         let members = Panel::new(&this, &session, |s, t, w, cx| s.render_members(t, w, cx).into_any_element(), cx);
-        let folded = prefs(cx).folded_groups_on(&session.read(cx).api.base()).iter().copied().collect();
+        let folded = prefs(cx).folded_groups_on(&session.read(cx).server_key).iter().copied().collect();
         ServerView {
             session,
             root,
+            window: window.window_handle(),
             backstage: false,
             center: Center::Stage,
             dms_open: false,
@@ -242,19 +250,14 @@ impl ServerView {
             drafts: HashMap::new(),
             call: None,
             call_subs: Vec::new(),
-            focused_tile: None,
-            stage_size: Default::default(),
-            theater: None,
-            theater_moved: std::time::Instant::now(),
-            theater_bar_hover: false,
-            theater_wake: gpui::Task::ready(()),
-            theater_leaving: None,
-            theater_leave_wake: gpui::Task::ready(()),
+            stage,
+            retro_checked: false,
+            away_sub: None,
             music_strip: None,
             link_hover: false,
             message_cue_at: None,
             ringing: None,
-            ink_layers: HashMap::new(),
+            topbar,
             sidebar,
             members,
             focus: cx.focus_handle(),
@@ -290,7 +293,7 @@ impl ServerView {
             });
             // Else the channel open when Ciranda last ran, while it is still a text channel.
             let saved = || {
-                let id = prefs(cx).last_channel(&s.api.base())?;
+                let id = prefs(cx).last_channel(&s.server_key)?;
                 s.channel(id).is_some_and(|c| c.kind == ChannelKind::Text).then_some(Room::Channel(id))
             };
             let first = || s.layout().into_iter().flat_map(|(_, cs)| cs).find(|c| c.kind == ChannelKind::Text).map(|c| Room::Channel(c.id));
@@ -312,7 +315,87 @@ impl ServerView {
         } else if gone {
             self.show_stage(cx);
         }
+        self.offer_retro(cx);
         cx.notify();
+    }
+
+    /// The year in review opens by itself once per server, the first time it is offered. Looked
+    /// for as the session changes until the server says whether it has one, then not again.
+    fn offer_retro(&mut self, cx: &mut Context<Self>) {
+        if self.retro_checked || self.backstage {
+            return;
+        }
+        let Some(year) = retro::season() else {
+            self.retro_checked = true;
+            return;
+        };
+        if !self.session.read(cx).supports("retro") {
+            return;
+        }
+        self.retro_checked = true;
+        let base = self.session.read(cx).api.base();
+        if prefs(cx).retro_seen_on(&base, year) {
+            return;
+        }
+        let (session, window) = (self.session.clone(), self.window);
+        // Dialogs open through the root, which may be busy running this.
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                set_prefs(cx, |p| p.set_retro_seen(&base, year));
+                retro::Retro::open(session, year, window, cx);
+            });
+        });
+    }
+
+    /// Off the background conversation in the middle once it is gone: its server left the rail,
+    /// or the conversation went there.
+    fn check_away(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.center, Center::Away(..)) && self.away_center(cx).is_none() {
+            self.leave_away(cx);
+            self.center = if self.dms_open { Center::Inbox } else { Center::Stage };
+            cx.notify();
+        }
+    }
+
+    /// The stream watched over the window is gone (it ended, or the call did): back to the window
+    /// as it was, out of the monitor's full screen too. That waits until this update is over, as
+    /// the window's own calls must.
+    fn theater_gone(&mut self, cx: &mut Context<Self>) {
+        if !self.stage.update(cx, |s, cx| s.drop_theater(cx)) {
+            return;
+        }
+        let window = self.window;
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, _| {
+                if window.is_fullscreen() {
+                    window.toggle_fullscreen();
+                }
+            });
+        });
+        self.redraw_rail(cx);
+        cx.notify();
+    }
+
+    /// Whether the stream watched over the window is still one of the call's.
+    fn theater_live(&self, cx: &App) -> bool {
+        self.live_theater(cx).is_some()
+    }
+
+    /// The stream watched over the window and the call's voice, while it is one of the call's.
+    fn live_theater(&self, cx: &App) -> Option<(Entity<crate::media::video::Tile>, Entity<crate::media::voice::Voice>)> {
+        let tile = self.stage.read(cx).theater.tile.clone()?;
+        let voice = self.call.as_ref()?.read(cx).voice.clone()?;
+        voice.read(cx).tiles.contains(&tile).then_some((tile, voice))
+    }
+
+    /// A stream is watched over the whole window: the root leaves the rail out for it.
+    pub fn in_theater(&self, cx: &App) -> bool {
+        self.stage.read(cx).theater.tile.is_some()
+    }
+
+    /// The stream just left, which the root draws a moment longer as it shrinks and fades.
+    pub fn theater_leaving(&self, cx: &App) -> Option<Entity<crate::media::video::Tile>> {
+        self.stage.read(cx).theater.leaving.clone()
     }
 
     fn on_event(&mut self, ev: &SessionEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -325,16 +408,16 @@ impl ServerView {
             SessionEvent::Message(room, m) => self.message_cue(*room, m, window, cx),
             SessionEvent::Ringing(id) => self.show_ringing(*id, window, cx),
             SessionEvent::CallChanged(id) => {
-                let still = self.session.read(cx).calls.get(id).is_some_and(|c| c.state == CallPhase::Ringing);
+                let still = self.session.read(cx).calls().get(id).is_some_and(|c| c.state == CallPhase::Ringing);
                 if !still && let Some(r) = self.ringing.take_if(|r| r.read(cx).conversation == *id) {
                     r.update(cx, |r, cx| r.close(cx));
                 }
                 cx.notify();
             }
             SessionEvent::SoundpadPlay { hash } => {
-                let deaf = self.call.as_ref().is_some_and(|c| c.read(cx).deafened);
+                let deaf = self.call.as_ref().is_some_and(|c| c.read(cx).deafened());
                 if !deaf {
-                    stage::play_clip(&self.session, hash.clone(), prefs(cx).soundpad_volume as f32 / 100., cx);
+                    stage::play_clip(&self.session, hash.clone(), crate::media::audio::gain_from_percent(prefs(cx).soundpad_volume), cx);
                 }
             }
             SessionEvent::Moved(to) => {
@@ -354,20 +437,20 @@ impl ServerView {
         const BURST: std::time::Duration = std::time::Duration::from_secs(2);
         let s = self.session.read(cx);
         let p = prefs(cx);
-        let mention = m.mentions.contains(&s.me.id) || m.mentions_everyone;
+        let mention = m.mentions.contains(&s.me().id) || m.mentions_everyone;
         let looking = s.viewing == Some(room) && window.is_window_active();
         let private = room.conversation().is_some();
         // A private message is written to you, as a mention is: it rings like one.
         let (cue, wanted) = if private { (Cue::Mention, p.mention_sound) } else { (Cue::Message, p.message_sound) };
-        if private && m.user_id != Some(s.me.id) && !looking {
+        if private && m.user_id != Some(s.me().id) && !looking {
             let name = s.display_name(m.user_id, None);
             crate::ui::tray::attention(window, &name, tr!("sent you a private message", "te mandou uma mensagem privada"), cx);
         }
-        if m.user_id == Some(s.me.id)
+        if m.user_id == Some(s.me().id)
             || (mention && !private)
             || looking
             || !wanted
-            || room.channel().is_some_and(|id| p.channel_muted(&s.api.base(), id))
+            || room.channel().is_some_and(|id| p.channel_muted(&s.server_key, id))
             || self.message_cue_at.is_some_and(|at| at.elapsed() < BURST)
         {
             return;
@@ -438,7 +521,7 @@ impl ServerView {
     }
 
     fn say_no_messages(&self, cx: &mut Context<Self>) {
-        let name = self.session.read(cx).server_name.clone();
+        let name = self.session.read(cx).server_name().to_string();
         overlay::toast(
             trf!(
                 "{} has no private messages: its server is older than them.",
@@ -472,17 +555,17 @@ impl ServerView {
             );
             return;
         }
-        let (muted, deafened) = self.carried_mute(cx);
+        let ears = self.carried_mute(cx);
         self.end_call_behind(cx);
         self.hang_up(false, cx);
-        match Call::dial(self.session.clone(), conversation, muted, deafened, cx) {
+        match Call::dial(self.session.clone(), conversation, ears, cx) {
             Ok(call) => self.adopt_call(call, window, cx),
             Err(e) => overlay::toast(e.message, cx),
         }
     }
 
     pub(crate) fn show_ringing(&mut self, conversation: ConversationId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(caller) = self.session.read(cx).calls.get(&conversation).map(|c| c.caller_id) else { return };
+        let Some(caller) = self.session.read(cx).calls().get(&conversation).map(|c| c.caller_id) else { return };
         if let Some(old) = self.ringing.take() {
             old.update(cx, |r, cx| r.close(cx));
         }
@@ -524,10 +607,10 @@ impl ServerView {
 
     fn answer_call(&mut self, conversation: ConversationId, window: &mut Window, cx: &mut Context<Self>) {
         self.ringing = None;
-        let (muted, deafened) = self.carried_mute(cx);
+        let ears = self.carried_mute(cx);
         self.end_call_behind(cx);
         self.hang_up(false, cx);
-        match Call::answer(self.session.clone(), conversation, muted, deafened, cx) {
+        match Call::answer(self.session.clone(), conversation, ears, cx) {
             Some(call) => {
                 self.adopt_call(call, window, cx);
                 self.open_room(Room::Dm(conversation), window, cx);
@@ -542,10 +625,10 @@ impl ServerView {
 
     /// The mute and deafen a new call starts with: as the call before had them, and muted when
     /// that is the setting.
-    fn carried_mute(&self, cx: &App) -> (bool, bool) {
+    fn carried_mute(&self, cx: &App) -> Ears {
         let call = self.call.clone().or_else(|| self.call_behind(cx)?.read(cx).call.clone());
-        let (muted, deafened) = call.map(|c| (c.read(cx).muted, c.read(cx).deafened)).unwrap_or((false, false));
-        (muted || prefs(cx).join_muted, deafened)
+        let ears = call.map(|c| c.read(cx).ears()).unwrap_or_default();
+        if prefs(cx).join_muted { ears.and_muted() } else { ears }
     }
 
     /// Makes `call` the one in progress: its events, the tray, the stage.
@@ -561,6 +644,9 @@ impl ServerView {
         });
         let observe = cx.observe(&call, |this, _, cx| {
             this.sync_screen_ink(cx);
+            if this.in_theater(cx) && !this.theater_live(cx) {
+                this.theater_gone(cx);
+            }
             cx.notify();
         });
         // The call before is over by now; what listened to it goes.
@@ -613,8 +699,10 @@ impl ServerView {
                 Center::Chat(room) => self.session.update(cx, |s, cx| s.open(room, cx)),
                 Center::Away(..) => {
                     if let Some((session, id)) = self.away_center(cx) {
+                        self.away_sub = Some(cx.observe(&session, |this, _, cx| this.check_away(cx)));
                         session.update(cx, |s, cx| s.open(Room::Dm(id), cx));
                     }
+                    self.check_away(cx);
                 }
                 Center::Inbox | Center::Stage => {}
             }
@@ -645,7 +733,7 @@ impl ServerView {
         let Some(behind) = self.call_behind(cx) else { return };
         let (url, user) = {
             let s = behind.read(cx).session.read(cx);
-            (s.api.base(), s.me.nickname.clone())
+            (s.api.base(), s.me().nickname.clone())
         };
         if let Some(root) = self.root.upgrade() {
             window.defer(cx, move |window, cx| root.update(cx, |r, cx| r.ask_go_to(&url, &user, None, window, cx)));
@@ -694,6 +782,7 @@ impl ServerView {
         self.center = Center::Away(at.0, at.1);
         self.set_dms_open(true, cx);
         self.last_dm = Some(self.center);
+        self.away_sub = Some(cx.observe(&session, |this, _, cx| this.check_away(cx)));
         let chat = self.away_chat(&session, conversation, window, cx);
         session.update(cx, |s, cx| s.open(Room::Dm(conversation), cx));
         chat.update(cx, |c, cx| c.focus_composer(window, cx));
@@ -728,7 +817,7 @@ impl ServerView {
             _ => None,
         };
         match (self.last_dm, away) {
-            (Some(Center::Chat(room)), _) if self.session.read(cx).dms.contains_key(&room.conversation().unwrap_or(-1)) => {
+            (Some(Center::Chat(room)), _) if room.conversation().is_some_and(|id| self.session.read(cx).dms.contains_key(&id)) => {
                 self.open_room(room, window, cx)
             }
             (_, Some((session, conversation))) => self.open_away(session, conversation, window, cx),
@@ -778,6 +867,7 @@ impl ServerView {
 
     /// Off a background conversation: its server no longer counts it as being looked at.
     fn leave_away(&mut self, cx: &mut Context<Self>) {
+        self.away_sub = None;
         if let Center::Away(id, _) = self.center
             && let Some(session) = crate::elsewhere::away_session(id, cx)
         {
@@ -850,7 +940,7 @@ impl ServerView {
     fn trim_chats(&mut self, cx: &mut Context<Self>) {
         let mut at = 0;
         while self.chats.len() > KEEP_CHATS && at + 1 < self.chats.len() {
-            if self.chats[at].view.read(cx).busy() {
+            if self.chats[at].view.read(cx).busy(cx) {
                 at += 1;
                 continue;
             }
@@ -881,7 +971,7 @@ impl ServerView {
             ChatEvent::Call(session, id) => {
                 let (url, user) = {
                     let s = session.read(cx);
-                    (s.api.base(), s.me.nickname.clone())
+                    (s.api.base(), s.me().nickname.clone())
                 };
                 let then = Some(Then::Dial(*id));
                 if let Some(root) = self.root.upgrade() {
@@ -911,12 +1001,12 @@ impl ServerView {
             return self.join_voice(id, None, window, cx);
         }
         let Some(channel) = self.session.read(cx).channel(id).cloned() else { return };
-        let owner = self.session.read(cx).me.role == Role::Owner;
+        let owner = self.session.read(cx).me().role == Role::Owner;
         // The call kept behind on another server ends too: only joining another call does that.
         let behind = self.call_behind(cx).and_then(|b| {
             let b = b.read(cx);
             let s = b.session.read(cx);
-            Some((s.place_name(b.call.as_ref()?.read(cx).place), s.server_name.clone()))
+            Some((s.place_name(b.call.as_ref()?.read(cx).place), s.server_name().to_string()))
         });
         let mut text = match (self.call_channel(cx).and_then(|c| self.session.read(cx).channel(c)), behind) {
             (Some(now), _) => trf!("You will leave {} and join this one.", "Você vai sair de {} e entrar neste.", now.name),
@@ -933,24 +1023,18 @@ impl ServerView {
             );
         }
         let this = cx.entity().downgrade();
-        Ask::open(
-            trf!("Join {}?", "Entrar em {}?", channel.name),
-            Some(text),
-            tr!("Join", "Entrar"),
-            false,
-            vec![Field::Check { label: tr!("Don't ask again", "Não perguntar de novo"), on: false }],
-            window,
-            cx,
-            move |v, window, cx| {
-                if !v[0].is_empty() {
+        Prompt::new(trf!("Join {}?", "Entrar em {}?", channel.name), tr!("Join", "Entrar"))
+            .text(text)
+            .field(Field::Check { label: tr!("Don't ask again", "Não perguntar de novo"), on: false })
+            .open(window, cx, move |a, window, cx| {
+                if a.checked(0) {
                     set_prefs(cx, |p| p.confirm_voice_join = false);
                 }
                 if let Some(this) = this.upgrade() {
                     this.update(cx, |this, cx| this.join_voice(id, None, window, cx));
                 }
                 None
-            },
-        );
+            });
     }
 
     pub fn join_voice(&mut self, id: ChannelId, password: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -959,11 +1043,11 @@ impl ServerView {
             cx.notify();
             return;
         }
-        let (muted, deafened) = self.carried_mute(cx);
+        let ears = self.carried_mute(cx);
         // Quietly: the new channel's connect is the sound of switching.
         self.end_call_behind(cx);
         self.hang_up(false, cx);
-        let call = Call::join(self.session.clone(), id, password, muted, deafened, cx);
+        let call = Call::join(self.session.clone(), id, password, ears, cx);
         self.adopt_call(call, window, cx);
     }
 
@@ -988,8 +1072,9 @@ impl ServerView {
             self.redraw_rail(cx);
         }
         // The tile of a stream that is gone with the call would otherwise be held until the next
-        // one; the theater view lets go of its own on the next draw, which also leaves fullscreen.
-        self.focused_tile = None;
+        // one, and the stream watched over the window goes with it.
+        self.stage.update(cx, |s, _| s.focused_tile = None);
+        self.theater_gone(cx);
         if self.center == Center::Stage {
             self.on_session(cx);
         }
@@ -999,36 +1084,27 @@ impl ServerView {
     fn ask_password(&mut self, channel: ChannelId, wrong: bool, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.session.read(cx).channel(channel).map(|c| c.name.clone()).unwrap_or_default();
         let this = cx.entity().downgrade();
-        Ask::open(
-            trf!("{} is locked", "{} está trancado", name),
-            Some(
-                if wrong {
-                    tr!("That password is not it. Try again.", "Essa senha não é a certa. Tente de novo.")
-                } else {
-                    tr!("Type the channel's password to join.", "Digite a senha do canal para entrar.")
-                }
-                .into(),
-            ),
-            tr!("Join", "Entrar"),
-            false,
-            vec![Field::Text {
+        Prompt::new(trf!("{} is locked", "{} está trancado", name), tr!("Join", "Entrar"))
+            .text(if wrong {
+                tr!("That password is not it. Try again.", "Essa senha não é a certa. Tente de novo.")
+            } else {
+                tr!("Type the channel's password to join.", "Digite a senha do canal para entrar.")
+            })
+            .field(Field::Text {
                 label: tr!("Password", "Senha"),
                 value: String::new(),
                 placeholder: "",
                 secret: true,
                 multiline: false,
                 max: 64,
-            }],
-            window,
-            cx,
-            move |v, window, cx| {
+            })
+            .open(window, cx, move |a, window, cx| {
                 if let Some(this) = this.upgrade() {
-                    let pw = v[0].clone();
+                    let pw = a.text(0).to_string();
                     this.update(cx, |this, cx| this.join_voice(channel, Some(pw), window, cx));
                 }
                 None
-            },
-        );
+            });
     }
 
     pub fn toggle_mute(&mut self, cx: &mut Context<Self>) {
@@ -1037,7 +1113,7 @@ impl ServerView {
         }
         if let Some(call) = &self.call {
             call.update(cx, |c, cx| {
-                let m = !c.muted;
+                let m = !c.muted();
                 c.set_muted(m, cx)
             });
         }
@@ -1049,7 +1125,7 @@ impl ServerView {
         }
         if let Some(call) = &self.call {
             call.update(cx, |c, cx| {
-                let d = !c.deafened;
+                let d = !c.deafened();
                 c.set_deafened(d, cx)
             });
         }
@@ -1153,12 +1229,13 @@ impl ServerView {
     pub fn peer_menu(&mut self, place: Place, user: UserId, mid: i64, at: Point<Pixels>, _: &mut Window, cx: &mut Context<Self>) {
         let s = self.session.read(cx);
         // An admin's say ends at the channels: a private call is nobody's to moderate.
-        let channel = place.channel().unwrap_or(-1);
-        let admin = s.me.role.is_admin() && place.channel().is_some();
-        let force_muted = s.rosters.get(&channel).and_then(|r| r.iter().find(|m| m.mid == mid)).is_some_and(|m| m.force_muted);
+        let channel = place.channel();
+        let admin = s.me().role.is_admin() && channel.is_some();
+        let force_muted =
+            channel.and_then(|c| s.rosters().get(&c)).and_then(|r| r.iter().find(|m| m.mid == mid)).is_some_and(|m| m.force_muted);
         let in_my_call = self.call_place(cx) == Some(place);
         let others: Vec<(ChannelId, String)> =
-            s.channels.iter().filter(|c| c.kind == ChannelKind::Voice && c.id != channel).map(|c| (c.id, c.name.clone())).collect();
+            s.channels.iter().filter(|c| c.kind == ChannelKind::Voice && Some(c.id) != channel).map(|c| (c.id, c.name.clone())).collect();
         let name = s.display_name(Some(user), None);
         let mut items = Vec::new();
         if in_my_call && let Some(call) = self.call.clone() {
@@ -1200,7 +1277,6 @@ impl ServerView {
                 items.push(MenuEntry::item(
                     if muted_for_me { "volume" } else { "volume-off" },
                     if muted_for_me { tr!("Unmute for me", "Reativar o som para mim") } else { tr!("Mute for me", "Silenciar para mim") },
-                    false,
                     move |_, cx| voice.update(cx, |v, cx| v.set_volume(user, if muted_for_me { 1. } else { 0. }, cx)),
                 ));
             }
@@ -1210,23 +1286,25 @@ impl ServerView {
                 items.push(MenuEntry::rule());
             }
             let session = self.session.clone();
-            items.push(MenuEntry::item(
-                "mic-off",
-                if force_muted { tr!("Let them speak", "Deixar falar") } else { tr!("Mute for everyone", "Silenciar para todos") },
-                !force_muted,
-                move |_, cx| {
-                    let payload = serde_json::json!({ "channelId": channel, "mid": mid, "muted": !force_muted });
-                    request(&session, "admin:force-mute", payload, cx);
-                },
-            ));
+            items.push(
+                MenuEntry::item(
+                    "mic-off",
+                    if force_muted { tr!("Let them speak", "Deixar falar") } else { tr!("Mute for everyone", "Silenciar para todos") },
+                    move |_, cx| {
+                        let payload = serde_json::json!({ "channelId": channel, "mid": mid, "muted": !force_muted });
+                        request(&session, "admin:force-mute", payload, cx);
+                    },
+                )
+                .danger_if(!force_muted),
+            );
             for (to, to_name) in others {
                 let session = self.session.clone();
-                items.push(MenuEntry::item("arrow-right", trf!("Move to {}", "Mover para {}", to_name), false, move |_, cx| {
+                items.push(MenuEntry::item("arrow-right", trf!("Move to {}", "Mover para {}", to_name), move |_, cx| {
                     request(&session, "admin:move", serde_json::json!({ "userId": user, "toChannelId": to }), cx);
                 }));
             }
             let session = self.session.clone();
-            items.push(MenuEntry::item("phone-off", tr!("Disconnect", "Desconectar"), true, move |_, cx| {
+            items.push(MenuEntry::danger("phone-off", tr!("Disconnect", "Desconectar"), move |_, cx| {
                 request(&session, "admin:move", serde_json::json!({ "userId": user, "toChannelId": null }), cx);
             }));
         }
@@ -1241,10 +1319,10 @@ impl ServerView {
         let k = &ev.keystroke;
         // Over the whole window: Esc leaves the monitor's full screen first, then this; F toggles
         // the monitor's full screen.
-        if self.theater.is_some() && !k.modifiers.secondary() && !k.modifiers.alt {
+        if self.in_theater(cx) && !k.modifiers.secondary() && !k.modifiers.alt {
             match k.key.as_str() {
                 "escape" if window.is_fullscreen() => window.toggle_fullscreen(),
-                "escape" => self.leave_theater(window, cx),
+                "escape" => self.stage.update(cx, |s, cx| s.leave_theater(window, cx)),
                 "f" => window.toggle_fullscreen(),
                 _ => return,
             }
@@ -1293,9 +1371,9 @@ impl ServerView {
     // Drawing.
 
     fn render_topbar(&mut self, t: &Theme, cx: &mut Context<Self>) -> gpui::Div {
-        let picture = self.session.update(cx, |s, cx| s.server_picture(cx));
+        let picture = self.session.read(cx).server_picture();
         let s = self.session.read(cx);
-        let role = s.me.role;
+        let role = s.me().role;
         let up = s.link == Link::Up;
         // Before the socket was ever up the link is coming up, not coming back.
         let first = !s.ever_up;
@@ -1308,7 +1386,7 @@ impl ServerView {
         // Connected, it is only the dot; it opens on hover, and stays open while something is wrong.
         let open = !up || self.link_hover;
         let text2 = t.text2;
-        let server_name = s.server_name.clone();
+        let server_name = s.server_name().to_string();
         let retro_year = retro::season().filter(|_| !self.dms_open && s.supports("retro"));
         let lead = div().flex().items_center().gap(px(10.));
         // The conversations are every server's: their title, not this server's.
@@ -1328,7 +1406,7 @@ impl ServerView {
             lead.child(admin::mark(picture, t))
                 .child(admin::entry(server_name, role, t, cx))
                 // Down a touch, to sit on the name's letters as the gear does.
-                .when(role.is_admin(), |d| d.child(admin::role_chip(role, t).relative().top(px(1.))))
+                .when(role.is_admin(), |d| d.child(role_chip(role, t).relative().top(px(1.))))
         };
         div()
             .flex()
@@ -1341,23 +1419,28 @@ impl ServerView {
             .children(crate::ui::updates::button(cx))
             .when_some(retro_year, |d, year| {
                 d.child(
-                    div()
-                        .id("retro-open")
+                    pressable("retro-open", None, t)
                         .flex()
                         .items_center()
                         .gap(px(6.))
                         .h(px(28.))
                         .px(px(10.))
                         .rounded_full()
-                        .cursor_pointer()
                         .bg(t.accent_soft)
+                        // Its fill is the keyboard's own: it wears a ring there instead.
+                        .focus_visible({
+                            let ring = t.accent_text;
+                            move |s| s.shadow(focus_ring(ring))
+                        })
                         .hover(|s| s.opacity(0.85))
                         .child(icon("sparkles", 14., t.accent_text))
-                        .child(div().text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.accent_text).child(trf!(
-                            "{} in review",
-                            "Retrospectiva {}",
-                            year
-                        )))
+                        .child(
+                            div()
+                                .text_size(px(text::CAPTION.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(t.accent_text)
+                                .child(trf!("{} in review", "Retrospectiva {}", year)),
+                        )
                         .on_click(cx.listener(move |this, _, window, cx| retro::Retro::open(this.session.clone(), year, window, cx))),
                 )
             })
@@ -1372,9 +1455,10 @@ impl ServerView {
                     .rounded_full()
                     .border_1()
                     .child(status_dot(color, true))
+                    // Only the bar shows it, so only the bar draws again.
                     .on_hover(cx.listener(|this, on: &bool, _, cx| {
                         this.link_hover = *on;
-                        cx.notify();
+                        this.topbar.update(cx, |_, cx| cx.notify());
                     }))
                     .with_spring("link-open", SpringAnimation::new(SpringConfig::new(420., 41., 1.)).to(open), move |d, phase| {
                         let p = phase.0.clamp(0., 1.);
@@ -1387,7 +1471,7 @@ impl ServerView {
                                 .max_w(px(120. * p))
                                 .opacity(p)
                                 .font_family(crate::theme::MONO)
-                                .text_size(px(11.))
+                                .text_size(px(text::LABEL.0))
                                 .text_color(text2)
                                 .child(state),
                         )
@@ -1416,15 +1500,15 @@ impl ServerView {
     }
 
     fn render_self(&mut self, t: &Theme, cx: &mut Context<Self>) -> gpui::Div {
-        let me = self.session.read(cx).me.clone();
-        let img = self.session.update(cx, |s, cx| s.avatar(me.id, cx));
+        let me = self.session.read(cx).me().clone();
+        let img = self.session.read(cx).avatar(me.id);
         // The call kept behind on another server is yours too; you are someone else there.
         let (call, my_id) = match self.call_behind(cx) {
-            Some(b) => (b.read(cx).call.clone(), b.read(cx).session.read(cx).me.id),
+            Some(b) => (b.read(cx).call.clone(), b.read(cx).session.read(cx).me().id),
             None => (self.call.clone(), me.id),
         };
         let call = call.as_ref().map(|c| c.read(cx));
-        let (muted, deafened) = call.map(|c| (c.muted, c.deafened)).unwrap_or((false, false));
+        let (muted, deafened) = call.map(|c| (c.muted(), c.deafened())).unwrap_or((false, false));
         let in_call = call.is_some();
         let speaking = call.is_some_and(|c| c.is_speaking(my_id, cx));
         let status = if !in_call {
@@ -1448,8 +1532,7 @@ impl ServerView {
             .border_1()
             .border_color(t.stroke)
             .child(
-                div()
-                    .id("self-profile")
+                pressable("self-profile", Some(hover), t)
                     .flex()
                     .flex_1()
                     .min_w(px(0.))
@@ -1457,8 +1540,6 @@ impl ServerView {
                     .gap(px(8.))
                     .p(px(2.))
                     .rounded(px(radius::INNER))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
                     .child(avatar(me.name(), img, 32., speaking.then_some(t.success)))
                     .child(
                         div()
@@ -1466,9 +1547,13 @@ impl ServerView {
                             .flex_col()
                             .min_w(px(0.))
                             .child(
-                                div().truncate().text_size(px(13.5)).font_weight(gpui::FontWeight::SEMIBOLD).child(me.name().to_string()),
+                                div()
+                                    .truncate()
+                                    .text_size(px(text::NAME.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(me.name().to_string()),
                             )
-                            .child(div().truncate().text_size(px(11.5)).text_color(t.text3).child(status)),
+                            .child(div().truncate().text_size(px(text::SMALL.0)).text_color(t.text3).child(status)),
                     )
                     .tooltip(tip(tr!("Your profile and settings", "Seu perfil e configurações"), t))
                     .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
@@ -1511,7 +1596,7 @@ impl ServerView {
         let call = b.call.clone()?;
         let c = call.read(cx);
         let s = b.session.read(cx);
-        let (place, server) = (s.place_name(c.place), s.server_name.clone());
+        let (place, server) = (s.place_name(c.place), s.server_name().to_string());
         let private = c.place.conversation().is_some();
         let ringing = c.ringing(cx);
         let ping = c.voice.as_ref().and_then(|v| v.read(cx).ping_ms);
@@ -1535,15 +1620,20 @@ impl ServerView {
                 .border_color(color.opacity(0.65))
                 .child(signal_bars(ping, t))
                 .child(
-                    div()
-                        .id("voice-behind")
+                    pressable("voice-behind", None, t)
                         .flex()
                         .flex_col()
                         .flex_1()
                         .min_w(px(0.))
-                        .cursor_pointer()
-                        .child(div().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(color).child(label_text))
-                        .child(div().truncate().text_size(px(12.)).text_color(t.text2).child(format!("{place} · {server}")))
+                        .rounded(px(radius::INNER))
+                        .child(
+                            div()
+                                .text_size(px(text::CONTROL.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(color)
+                                .child(label_text),
+                        )
+                        .child(div().truncate().text_size(px(text::CAPTION.0)).text_color(t.text2).child(format!("{place} · {server}")))
                         .tooltip(tip(trf!("Back to {}", "Voltar para {}", server), t))
                         .on_click(cx.listener(|this, _, window, cx| this.go_to_call(window, cx))),
                 )
@@ -1568,7 +1658,7 @@ impl ServerView {
         let mic_failed = voice.as_ref().is_some_and(|v| v.read(cx).mic_failed());
         let (camera_on, screen_on) = stage::sharing(&self.session, voice.as_ref(), cx);
         // Cirandinha: in a voice channel, on a server that has it on.
-        let music_on = !private && self.session.read(cx).server_info.as_ref().is_some_and(|i| i.music_on());
+        let music_on = !private && self.session.read(cx).server_info().is_some_and(|i| i.music_on());
         let player = c.music.clone().filter(|_| music_on);
         let channel = c.place.channel();
         let strip = match (&player, channel) {
@@ -1616,15 +1706,20 @@ impl ServerView {
                             t,
                         )))
                         .child(
-                            div()
-                                .id("voice-title")
+                            pressable("voice-title", None, t)
                                 .flex()
                                 .flex_col()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .cursor_pointer()
-                                .child(div().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(color).child(label_text))
-                                .child(div().truncate().text_size(px(12.)).text_color(t.text2).child(name))
+                                .rounded(px(radius::INNER))
+                                .child(
+                                    div()
+                                        .text_size(px(text::CONTROL.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(color)
+                                        .child(label_text),
+                                )
+                                .child(div().truncate().text_size(px(text::CAPTION.0)).text_color(t.text2).child(name))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.show_stage(cx);
                                     cx.notify();
@@ -1708,20 +1803,19 @@ impl ServerView {
 }
 
 fn panel_button(id: &'static str, glyph: &'static str, on: bool, t: &Theme) -> gpui::Stateful<gpui::Div> {
-    let hover = t.control_hover;
-    div()
-        .id(id)
+    let ring = t.accent_text;
+    pressable(id, (!on).then_some(t.control_hover), t)
         .flex()
         .flex_1()
         .items_center()
         .justify_center()
         .h(px(34.))
         .rounded(px(radius::ICON))
-        .cursor_pointer()
         .bg(if on { t.accent_soft } else { t.control })
         .border_1()
         .border_color(if on { t.accent.opacity(0.5) } else { t.stroke })
-        .when(!on, |d| d.hover(move |s| s.bg(hover)))
+        // Switched on it is filled as the keyboard's fill is: its edge lights instead.
+        .focus_visible(move |s| s.border_color(ring))
         .active(|s| s.opacity(0.8))
         .child(icon(glyph, 16., if on { t.accent } else { t.text }))
 }
@@ -1768,45 +1862,21 @@ impl<F: Fn(f32, &mut App) + 'static> VolumeSlider<F> {
 impl Render for ServerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = current();
-        if let Some(tile) = self.theater.clone() {
-            let voice = self.call.as_ref().and_then(|c| c.read(cx).voice.clone());
-            if let Some(voice) = voice.filter(|v| v.read(cx).tiles.contains(&tile)) {
-                voice.read(cx).hide_streams(false);
-                return div()
-                    .key_context("Server")
-                    .track_focus(&self.focus)
-                    .on_key_down(cx.listener(Self::on_key))
-                    .size_full()
-                    .child(stage::theater_entering(self.render_theater(&tile, &voice, &t, window, cx), &tile));
-            }
-            // The stream ended, or the call did.
-            self.theater = None;
-            if window.is_fullscreen() {
-                window.toggle_fullscreen();
-            }
-            let root = self.root.clone();
-            cx.defer(move |cx| {
-                let _ = root.update(cx, |_, cx| cx.notify());
-            });
-        }
-        // The year in review opens by itself once per server, the first time it is offered.
-        if let Some(year) = retro::season()
-            && !self.backstage
-            && self.session.read(cx).supports("retro")
-        {
-            let base = self.session.read(cx).api.base();
-            if !prefs(cx).retro_seen.get(&base).is_some_and(|seen| seen.contains(&year)) {
-                let session = self.session.clone();
-                window.defer(cx, move |window, cx| {
-                    set_prefs(cx, |p| p.retro_seen.entry(base).or_default().push(year));
-                    retro::Retro::open(session, year, window, cx);
-                });
-            }
+        if let Some((tile, voice)) = self.live_theater(cx) {
+            voice.read(cx).hide_streams(false);
+            // The stage draws the stream itself, by the same rule (`Stage::live_theater`).
+            let theater = self.stage.clone().cached(StyleRefinement::default().size_full()).into_any_element();
+            return div()
+                .key_context("Server")
+                .track_focus(&self.focus)
+                .on_key_down(cx.listener(Self::on_key))
+                .size_full()
+                .child(stage::theater_entering(theater, &tile));
         }
         let show_members =
             !self.dms_open && prefs(cx).show_members && f32::from(window.viewport_size().width) > 900. * crate::theme::scale();
         let narrow = f32::from(window.viewport_size().width) < 720. * crate::theme::scale();
-        let topbar = self.render_topbar(&t, cx);
+        let topbar = self.topbar.clone().cached(StyleRefinement::default().w_full().h(px(48.)).flex_none());
         let sidebar = self.sidebar.clone().cached(StyleRefinement::default().flex_1().min_h(px(0.)).w_full());
         let voice_panel = self.render_voice_panel(&t, cx);
         let self_strip = self.render_self(&t, cx);
@@ -1815,15 +1885,8 @@ impl Render for ServerView {
         if let Some(voice) = self.call.as_ref().and_then(|c| c.read(cx).voice.as_ref()) {
             voice.read(cx).hide_streams(self.center != Center::Stage);
         }
-        let away = match self.center {
-            Center::Away(..) => self.away_center(cx),
-            _ => None,
-        };
-        if matches!(self.center, Center::Away(..)) && away.is_none() {
-            // Its server left the rail, or the conversation is gone.
-            self.leave_away(cx);
-            self.center = if self.dms_open { Center::Inbox } else { Center::Stage };
-        }
+        // Gone, it is let go by `check_away`; until then the stage stands in.
+        let away = self.away_center(cx);
         let center: AnyElement = match (self.center, away) {
             (Center::Chat(room), _) => self.chat_view(room, window, cx).cached(StyleRefinement::default().size_full()).into_any_element(),
             (Center::Away(..), Some((session, id))) => {
@@ -1836,16 +1899,7 @@ impl Render for ServerView {
                 .items_center()
                 .justify_center()
                 .gap(px(10.))
-                .child(
-                    div()
-                        .size(px(64.))
-                        .rounded_full()
-                        .bg(t.layer)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon("message", 26., t.text3)),
-                )
+                .child(icon_tile("message", 64., 26., t.text3, t.layer).rounded_full())
                 .child(title(tr!("Your conversations", "Suas conversas"), t.text))
                 .child(caption(
                     tr!(
@@ -1855,7 +1909,7 @@ impl Render for ServerView {
                     t.text3,
                 ))
                 .into_any_element(),
-            _ => self.render_stage(&t, window, cx).into_any_element(),
+            _ => self.stage.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
         };
         // A channel, a conversation or the stage taking another's place fades in as it rises.
         let center = crate::motion::enter(div().size_full().child(center), SharedString::from(format!("center-{:?}", self.center)));

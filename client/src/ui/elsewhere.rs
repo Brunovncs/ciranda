@@ -28,7 +28,7 @@ impl Root {
         let p = prefs(cx);
         let home = elsewhere::elsewhere(cx).and_then(|e| e.home.clone()).map(|s| {
             let s = s.read(cx);
-            key(&s.api.base(), &s.me.nickname)
+            key(&s.api.base(), &s.me().nickname)
         });
         let wanted: Vec<SavedServer> = p
             .account_servers(&p.active_account)
@@ -164,9 +164,9 @@ impl Root {
     /// screen or on one in the background. The dialog that rang went with the screen before.
     pub(super) fn resume_rings(&mut self, window: &mut Window, cx: &mut Context<Root>) {
         let me = |s: &Session| {
-            s.calls
+            s.calls()
                 .values()
-                .filter(|c| c.state == CallPhase::Ringing && c.callee_id == s.me.id)
+                .filter(|c| c.state == CallPhase::Ringing && c.callee_id == s.me().id)
                 .map(|c| c.conversation_id)
                 .collect::<Vec<_>>()
         };
@@ -197,7 +197,7 @@ impl Root {
         match ev {
             SessionEvent::Message(Room::Dm(id), m) => {
                 let s = session.read(cx);
-                if m.user_id == Some(s.me.id) {
+                if m.user_id == Some(s.me().id) {
                     return;
                 }
                 let looking = s.viewing == Some(Room::Dm(*id)) && window.is_window_active();
@@ -205,7 +205,7 @@ impl Root {
                     return;
                 }
                 let name = s.display_name(m.user_id, None);
-                let text = trf!("sent you a private message on {}", "te mandou uma mensagem privada em {}", s.server_name);
+                let text = trf!("sent you a private message on {}", "te mandou uma mensagem privada em {}", s.server_name());
                 crate::ui::tray::attention(window, &name, &text, cx);
                 if prefs(cx).mention_sound && self.away_cue_at.is_none_or(|at| at.elapsed() >= CUE_BURST) {
                     self.away_cue_at = Some(std::time::Instant::now());
@@ -214,7 +214,7 @@ impl Root {
             }
             SessionEvent::Ringing(conversation) => self.away_ringing(session, *conversation, window, cx),
             SessionEvent::CallChanged(conversation) => {
-                let still = session.read(cx).calls.get(conversation).is_some_and(|c| c.state == CallPhase::Ringing);
+                let still = session.read(cx).calls().get(conversation).is_some_and(|c| c.state == CallPhase::Ringing);
                 if !still && let Some((id, view)) = self.away_ringing.take() {
                     if id == session.entity_id() && view.read(cx).conversation == *conversation {
                         view.update(cx, |v, cx| v.close(cx));
@@ -226,7 +226,7 @@ impl Root {
             SessionEvent::SignedOut(_) => {
                 let (url, user) = {
                     let s = session.read(cx);
-                    (s.api.base(), s.me.nickname.clone())
+                    (s.api.base(), s.me().nickname.clone())
                 };
                 set_prefs(cx, |p| p.forget_token(&url, &user));
                 self.drop_away(session, cx);
@@ -239,14 +239,14 @@ impl Root {
     /// Someone on a server in the background is calling: the same dialog as on the server on
     /// screen. Answering goes to that server and picks up there.
     fn away_ringing(&mut self, session: &Entity<Session>, conversation: ConversationId, window: &mut Window, cx: &mut Context<Root>) {
-        let Some(caller) = session.read(cx).calls.get(&conversation).map(|c| c.caller_id) else { return };
+        let Some(caller) = session.read(cx).calls().get(&conversation).map(|c| c.caller_id) else { return };
         if let Some((_, old)) = self.away_ringing.take() {
             old.update(cx, |r, cx| r.close(cx));
         }
         let root = cx.entity().downgrade();
         let (url, user) = {
             let s = session.read(cx);
-            (s.api.base(), s.me.nickname.clone())
+            (s.api.base(), s.me().nickname.clone())
         };
         let declining = session.clone();
         let view = cx.new(|cx| Incoming {
@@ -278,7 +278,7 @@ impl Root {
         crate::media::audio::cue(Cue::Ring, cue_volume(cx).max(0.6));
         let s = session.read(cx);
         let name = s.display_name(Some(caller), None);
-        let text = trf!("is calling you on {}", "está te ligando em {}", s.server_name);
+        let text = trf!("is calling you on {}", "está te ligando em {}", s.server_name());
         crate::ui::tray::attention(window, &name, &text, cx);
         // Dialogs open through the root, which is busy running this.
         window.defer(cx, move |window, cx| super::overlay::open_dialog(view, window, cx));
@@ -306,24 +306,18 @@ impl Root {
         let (root, url, username) = (cx.entity().downgrade(), url.to_string(), username.to_string());
         // Dialogs open through the root, which is busy running this.
         window.defer(cx, move |window, cx| {
-            super::overlay::Ask::open(
-                trf!("Go to {}?", "Ir para {}?", name),
-                Some(trf!("You will leave {}.", "Você vai sair de {}.", place)),
-                tr!("Go", "Ir"),
-                false,
-                vec![super::overlay::Field::Check { label: tr!("Don't ask again", "Não perguntar de novo"), on: false }],
-                window,
-                cx,
-                move |v, window, cx| {
-                    if !v[0].is_empty() {
+            super::overlay::Prompt::new(trf!("Go to {}?", "Ir para {}?", name), tr!("Go", "Ir"))
+                .text(trf!("You will leave {}.", "Você vai sair de {}.", place))
+                .field(super::overlay::Field::Check { label: tr!("Don't ask again", "Não perguntar de novo"), on: false })
+                .open(window, cx, move |a, window, cx| {
+                    if a.checked(0) {
                         set_prefs(cx, |p| p.confirm_server_switch = false);
                     }
                     if let Some(root) = root.upgrade() {
                         root.update(cx, |r, cx| go(r, &url, &username, window, cx));
                     }
                     None
-                },
-            );
+                });
         });
     }
 

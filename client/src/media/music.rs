@@ -18,7 +18,8 @@
 //! is dropped. Every track is measured here (EBU R128) and brought to one loudness under the
 //! listener's own volume, so the volume chosen is the volume of every track.
 
-use super::audio::{self, RATE, Resampler, Source};
+use super::audio::{self, RATE, Resampler, Source, decode};
+use super::worker::Worker;
 use crate::core::types::*;
 use crate::core::{self, api::ApiError};
 use crate::prefs::{Prefs, prefs};
@@ -29,13 +30,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{Decoder, DecoderOptions};
-use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
-use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
-use symphonia::core::units::Time;
 
 /// How far off the sound may be, in ms, before it is started again from the right place: less
 /// than this is not heard as a difference, and starting again is.
@@ -66,73 +60,6 @@ const MAX_CUT_DB: f64 = 15.;
 const MAX_BOOST_DB: f64 = 9.;
 /// A quiet track is only turned up as far as this below full scale at its loudest sample.
 const HEADROOM_DB: f64 = 1.5;
-
-// ---------------------------------------------------------------------------------------- files
-
-/// A track's bytes for symphonia, shared rather than copied by every run.
-struct Shared(Arc<Vec<u8>>);
-
-impl AsRef<[u8]> for Shared {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-struct Opened {
-    format: Box<dyn FormatReader>,
-    decoder: Box<dyn Decoder>,
-    track: u32,
-    rate: u32,
-}
-
-fn open(bytes: Arc<Vec<u8>>) -> anyhow::Result<Opened> {
-    let mss = MediaSourceStream::new(Box::new(std::io::Cursor::new(Shared(bytes))), Default::default());
-    let mut hint = Hint::new();
-    hint.with_extension("m4a");
-    let probed = symphonia::default::get_probe().format(
-        &hint,
-        mss,
-        &FormatOptions { enable_gapless: true, ..Default::default() },
-        &MetadataOptions::default(),
-    )?;
-    let format = probed.format;
-    let track = format
-        .tracks()
-        .iter()
-        .find(|t| t.codec_params.codec != symphonia::core::codecs::CODEC_TYPE_NULL)
-        .ok_or_else(|| anyhow::anyhow!("no audio in the file"))?;
-    let decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
-    let rate = track.codec_params.sample_rate.unwrap_or(44_100);
-    Ok(Opened { track: track.id, rate, format, decoder })
-}
-
-/// Each decoded packet as interleaved stereo at the file's own rate, until the file ends or
-/// `each` says to stop.
-fn decode_packets(o: &mut Opened, mut each: impl FnMut(&[f32], u32) -> bool) {
-    let mut stereo = Vec::new();
-    let mut buf: Option<SampleBuffer<f32>> = None;
-    while let Ok(packet) = o.format.next_packet() {
-        if packet.track_id() != o.track {
-            continue;
-        }
-        let Ok(decoded) = o.decoder.decode(&packet) else { continue };
-        let spec = *decoded.spec();
-        let ch = spec.channels.count();
-        if ch == 0 {
-            continue;
-        }
-        if buf.as_ref().is_none_or(|b| b.capacity() < decoded.capacity() * ch) {
-            buf = Some(SampleBuffer::new(decoded.capacity() as u64, spec));
-        }
-        let b = buf.as_mut().expect("made above");
-        b.copy_interleaved_ref(decoded);
-        stereo.clear();
-        stereo.extend(b.samples().chunks_exact(ch).flat_map(|f| if ch == 1 { [f[0], f[0]] } else { [f[0], f[1]] }));
-        if !each(&stereo, spec.rate) {
-            return;
-        }
-    }
-}
 
 // ------------------------------------------------------------------------------------ loudness
 
@@ -241,12 +168,11 @@ impl Meter {
 
 /// How loud a whole file is; None when it cannot be read or is silence.
 pub fn measure(bytes: Arc<Vec<u8>>) -> Option<Loudness> {
-    let mut o = open(bytes).ok()?;
-    let mut meter = Meter::new(o.rate);
-    decode_packets(&mut o, |stereo, _| {
+    let mut file = decode::open(bytes, Some("m4a")).ok()?;
+    let mut meter = Meter::new(file.rate);
+    while let Some((stereo, _)) = file.next_stereo() {
         meter.push(stereo);
-        true
-    });
+    }
     meter.result()
 }
 
@@ -269,28 +195,28 @@ pub struct Run {
     /// The track's id in the queue and its file: the same track from another place is a new run.
     key: (String, String),
     source: Arc<Source>,
-    stop: Arc<AtomicBool>,
+    _decoder: Option<Worker>,
     from_ms: f64,
 }
 
 impl Run {
     fn start(key: (String, String), bytes: Arc<Vec<u8>>, from_ms: f64, gain: f32) -> Run {
         let (source, mut queue) = Source::track(gain, QUEUE_SAMPLES);
-        let stop = Arc::new(AtomicBool::new(false));
-        let (s, halt) = (source.clone(), stop.clone());
+        let s = source.clone();
         let from = from_ms.max(0.);
-        let spawned = std::thread::Builder::new().name("ciranda-music".into()).spawn(move || {
-            if let Err(e) = decode_run(bytes, from, &mut queue, &halt) {
+        let decoder = Worker::spawn("ciranda-music", move |stop| {
+            if let Err(e) = decode_run(bytes, from, &mut queue, stop) {
                 log::info!("music: the track did not play: {e}");
             }
             s.end_track();
         });
-        if let Err(e) = spawned {
-            log::warn!("music: no thread for the track: {e}");
+        if let Err(e) = &decoder {
+            // The run plays nothing, and the next check starts another.
+            log::error!("music: no thread for the track: {e}");
             source.end_track();
         }
         audio::audio().mixer.add(source.clone());
-        Run { key, source, stop, from_ms: from }
+        Run { key, source, _decoder: decoder.ok(), from_ms: from }
     }
 
     /// Where in the track the sound that has gone out is.
@@ -301,33 +227,17 @@ impl Run {
 
 impl Drop for Run {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
         audio::audio().mixer.remove(&self.source);
     }
 }
 
 /// A run's thread: from `from_ms` to the end of the file, into the speakers' queue at 48 kHz.
 fn decode_run(bytes: Arc<Vec<u8>>, from_ms: f64, queue: &mut rtrb::Producer<f32>, stop: &AtomicBool) -> anyhow::Result<()> {
-    let mut o = open(bytes)?;
-    // Frames to throw away after the seek: it lands on the packet before the place asked for.
-    let mut skip = 0usize;
-    if from_ms > 0. {
-        let to = o.format.seek(SeekMode::Accurate, SeekTo::Time { time: Time::from(from_ms / 1000.), track_id: Some(o.track) })?;
-        let tb = o.format.tracks().iter().find(|t| t.id == o.track).and_then(|t| t.codec_params.time_base);
-        let late = to.required_ts.saturating_sub(to.actual_ts);
-        skip = match tb {
-            Some(tb) => {
-                let t = tb.calc_time(late);
-                ((t.seconds as f64 + t.frac) * o.rate as f64).round() as usize
-            }
-            None => late as usize,
-        };
-        o.decoder.reset();
-    }
+    let mut file = decode::open(bytes, Some("m4a"))?;
+    let mut skip = if from_ms > 0. { file.seek_ms(from_ms)? } else { 0 };
     let mut resampler: Option<(u32, Resampler)> = None;
     let mut out = Vec::new();
-    decode_packets(&mut o, |stereo, rate| {
-        let mut stereo = stereo;
+    while let Some((mut stereo, rate)) = file.next_stereo() {
         if skip > 0 {
             let k = skip.min(stereo.len() / 2);
             skip -= k;
@@ -338,8 +248,10 @@ fn decode_run(bytes: Arc<Vec<u8>>, from_ms: f64, queue: &mut rtrb::Producer<f32>
         }
         out.clear();
         resampler.as_mut().expect("made above").1.process(stereo, &mut out);
-        push(queue, &out, stop)
-    });
+        if !push(queue, &out, stop) {
+            break;
+        }
+    }
     Ok(())
 }
 
@@ -368,8 +280,8 @@ fn push(queue: &mut rtrb::Producer<f32>, samples: &[f32], stop: &AtomicBool) -> 
 /// A track's file, fetched and measured.
 struct Ready {
     bytes: Arc<Vec<u8>>,
-    /// The loudness correction, as a multiplier.
-    level: f32,
+    /// The loudness correction, as a gain.
+    gain: f32,
 }
 
 /// The music of the voice channel you are in, as this computer plays it. Made with the call and
@@ -448,16 +360,17 @@ impl MusicPlayer {
         self.live(cx).and_then(|l| l.state.current_track()).and_then(|t| t.hash.as_ref()).is_some_and(|h| self.loading.contains(h))
     }
 
-    fn volume(cx: &App) -> f32 {
+    /// The music volume chosen, as a gain.
+    fn chosen_gain(cx: &App) -> f32 {
         let p = prefs(cx);
-        if p.music_muted { 0. } else { (p.music_volume as f32 / 100.).clamp(0., audio::MAX_GAIN) }
+        if p.music_muted { 0. } else { audio::gain_from_percent(p.music_volume).clamp(0., audio::MAX_GAIN) }
     }
 
     fn apply_gain(&mut self, cx: &mut Context<Self>) {
         if let Some(run) = &self.run
             && let Some(ready) = self.files.get(&run.key.1)
         {
-            run.source.gain.set(Self::volume(cx) * ready.level);
+            run.source.gain.set(Self::chosen_gain(cx) * ready.gain);
         }
     }
 
@@ -518,7 +431,7 @@ impl MusicPlayer {
             return;
         };
         let key = (track.id.clone(), hash);
-        let gain = Self::volume(cx) * ready.level;
+        let gain = Self::chosen_gain(cx) * ready.gain;
         match &self.run {
             Some(run) if run.key == key && (run.position_ms() - want).abs() <= DRIFT_MS => run.source.gain.set(gain),
             _ => {
@@ -556,7 +469,7 @@ impl MusicPlayer {
                     Ok((bytes, loudness)) => {
                         let db = gain_db_for(loudness);
                         log::info!("music: {hash} ready, {:?} -> {db:+.1} dB", loudness.map(|l| l.lufs));
-                        p.files.insert(hash, Arc::new(Ready { bytes, level: 10f32.powf(db as f32 / 20.) }));
+                        p.files.insert(hash, Arc::new(Ready { bytes, gain: audio::gain_from_db(db as f32) }));
                     }
                     Err(e) => {
                         log::info!("music: {hash} could not be fetched: {}", e.message);

@@ -1,9 +1,12 @@
-//! What a colour theme draws over its gradient (`theme::scenes`): a still picture as SVG (a
+//! What a colour theme draws over its gradient (`theme::Scene`): a still picture as SVG (a
 //! skyline in neon, a city in winter, mountains under the moon, a page of a notebook, a world of
 //! blocks) and what moves in front of it (rain and glitches, snow, embers, a paper plane, clouds).
-//! Everything is drawn from a fixed seed, so a theme looks the same every time.
+//! Everything is drawn from a fixed seed, so a theme looks the same every time. What moves is
+//! worked out as plain data at each tick and painted straight onto the window (`paint`), not laid
+//! out as elements thirty times a second.
 
-use gpui::{AnyElement, IntoElement, ParentElement, Styled, div, px};
+use crate::theme::Scene;
+use gpui::{BorderStyle, Bounds, Corners, Edges, Hsla, Pixels, RenderImage, Window, point, px, size};
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -43,21 +46,16 @@ fn hash(i: u32, salt: u32) -> f32 {
     r.f()
 }
 
-/// Whether `scene` has a picture over its gradient.
-pub fn has_art(scene: &str) -> bool {
-    matches!(scene, "nightcity" | "division" | "middleearth" | "bullworth" | "blocks" | "outerwilds")
-}
-
 /// The picture for `scene` over an area `w` by `h`, or None for one that has only its gradient.
-pub fn art(scene: &str, w: f32, h: f32) -> Option<String> {
+pub fn art(scene: Scene, w: f32, h: f32) -> Option<String> {
     let body = match scene {
-        "nightcity" => night_city(w, h),
-        "division" => division(w, h),
-        "middleearth" => middle_earth(w, h),
-        "bullworth" => bullworth(w, h),
-        "blocks" => blocks(w, h),
-        "outerwilds" => outer_wilds(w, h),
-        _ => return None,
+        Scene::NightCity => night_city(w, h),
+        Scene::Division => division(w, h),
+        Scene::MiddleEarth => middle_earth(w, h),
+        Scene::Bullworth => bullworth(w, h),
+        Scene::Blocks => blocks(w, h),
+        Scene::OuterWilds => outer_wilds(w, h),
+        Scene::ViceCity => return None,
     };
     Some(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">{body}</svg>"#))
 }
@@ -628,64 +626,135 @@ fn blocks(w: f32, h: f32) -> String {
     s
 }
 
-/// How many frames a second `scene` moves at, or None for one that holds still.
-pub fn fps(scene: &str) -> Option<u64> {
-    match scene {
-        "nightcity" | "division" | "middleearth" | "bullworth" | "outerwilds" => Some(30),
-        "blocks" => Some(12),
-        _ => None,
-    }
+/// Something moving over a colour theme, in logical pixels from the corner of the area it was
+/// worked out for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Particle {
+    /// A round dot `size` across, centred on `(x, y)`.
+    Dot {
+        x: f32,
+        y: f32,
+        size: f32,
+        color: Hsla,
+    },
+    Rect {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        color: Hsla,
+    },
+    /// A circle `size` across centred on `(x, y)`, filled with `fill`, its edge `edge` wide.
+    Ring {
+        x: f32,
+        y: f32,
+        size: f32,
+        edge: f32,
+        edge_color: Hsla,
+        fill: Hsla,
+    },
+    /// One of the pictures drawn once, at `opacity`.
+    Sprite {
+        sprite: Sprite,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        opacity: f32,
+    },
 }
 
-/// Whether `scene`'s picture and what moves in it lie under the page's darkening (a world in
-/// daylight, which text must read over) rather than over it (a night scene, drawn dark, whose
-/// lights should stay bright).
-pub fn under_the_page(scene: &str) -> bool {
-    scene == "blocks"
+/// The pictures things that move are drawn with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Sprite {
+    /// A streak of rain, slanting, fading in from its top.
+    Rain,
+    Plane,
+}
+
+impl Sprite {
+    /// Its picture at `opacity`, as SVG twice the size it is shown at, as the old elements had it.
+    fn svg(self, opacity: f32) -> String {
+        match self {
+            Sprite::Rain => format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 32" width="16" height="64"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#bfefff" stop-opacity="0"/><stop offset="1" stop-color="#bfefff" stop-opacity="0.9"/></linearGradient></defs><g opacity="{opacity}"><path d="M7 0L1 32" stroke="url(#g)" stroke-width="1.4" stroke-linecap="round"/></g></svg>"##
+            ),
+            Sprite::Plane => format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 30" width="96" height="60"><g opacity="{opacity}"><path d="M2 14L46 2L18 28L16 18Z" fill="#fff" opacity="0.9"/><path d="M16 18L46 2L22 20Z" fill="#dfe6f2"/><path d="M16 18L18 28L22 20Z" fill="#b9c4d6"/></g></svg>"##
+            ),
+        }
+    }
+
+    /// Its picture at `opacity`, to the nearest 2%: the window paints an image without an opacity
+    /// of its own, so each is drawn with it, once, the first time it is asked for.
+    fn image(self, opacity: f32) -> Option<Arc<RenderImage>> {
+        type Drawn = std::collections::HashMap<(Sprite, u8), Option<Arc<RenderImage>>>;
+        thread_local! {
+            static DRAWN: std::cell::RefCell<Drawn> = Default::default();
+        }
+        let step = (opacity.clamp(0., 1.) * 50.).round() as u8;
+        DRAWN.with(|d| {
+            d.borrow_mut()
+                .entry((self, step))
+                .or_insert_with(|| {
+                    let svg = self.svg(f32::from(step) / 50.);
+                    gpui::SvgRenderer::new(Arc::new(())).render_single_frame(svg.as_bytes(), 1.0).ok()
+                })
+                .clone()
+        })
+    }
 }
 
 /// What moves in `scene` at `t` seconds, over an area `w` by `h`.
-pub fn particles(scene: &str, t: f32, w: f32, h: f32) -> Vec<AnyElement> {
+pub fn particles(scene: Scene, t: f32, w: f32, h: f32) -> Vec<Particle> {
     match scene {
-        "nightcity" => rain_and_glitches(t, w, h),
-        "division" => snow(t, w, h),
-        "middleearth" => embers(t, w, h),
-        "bullworth" => paper_plane(t, w, h),
-        "blocks" => clouds(t, w, h),
-        "outerwilds" => campfire_and_sky(t, w, h),
-        _ => Vec::new(),
+        Scene::NightCity => rain_and_glitches(t, w, h),
+        Scene::Division => snow(t, w, h),
+        Scene::MiddleEarth => embers(t, w, h),
+        Scene::Bullworth => paper_plane(t, w, h),
+        Scene::Blocks => clouds(t, w, h),
+        Scene::OuterWilds => campfire_and_sky(t, w, h),
+        Scene::ViceCity => Vec::new(),
     }
 }
 
-fn dot(x: f32, y: f32, size: f32, color: gpui::Hsla) -> AnyElement {
-    div().absolute().left(px(x - size / 2.)).top(px(y - size / 2.)).size(px(size)).rounded_full().bg(color).into_any_element()
-}
-
-fn rgba(c: u32, a: f32) -> gpui::Hsla {
-    gpui::Hsla::from(gpui::rgb(c)).opacity(a)
-}
-
-/// A picture made once from SVG, for things drawn many times.
-fn picture(key: &'static str, svg: &'static str) -> Arc<gpui::Image> {
-    thread_local! {
-        static MADE: std::cell::RefCell<std::collections::HashMap<&'static str, Arc<gpui::Image>>> = Default::default();
+/// Paints `particles` into `bounds`, the area they were worked out for.
+pub fn paint(particles: &[Particle], bounds: Bounds<Pixels>, window: &mut Window) {
+    let at = |x: f32, y: f32, w: f32, h: f32| Bounds::new(bounds.origin + point(px(x), px(y)), size(px(w), px(h)));
+    let round = |b: Bounds<Pixels>, d: f32, fill: Hsla, edge: f32, edge_color: Hsla| {
+        gpui::quad(b, Corners::all(px(d / 2.)), fill, Edges::all(px(edge)), edge_color, BorderStyle::default())
+    };
+    for p in particles {
+        match *p {
+            Particle::Dot { x, y, size, color } => {
+                window.paint_quad(round(at(x - size / 2., y - size / 2., size, size), size, color, 0., gpui::transparent_black()))
+            }
+            Particle::Rect { x, y, w, h, color } => window.paint_quad(gpui::fill(at(x, y, w, h), color)),
+            Particle::Ring { x, y, size, edge, edge_color, fill } => {
+                window.paint_quad(round(at(x - size / 2., y - size / 2., size, size), size, fill, edge, edge_color))
+            }
+            Particle::Sprite { sprite, x, y, w, h, opacity } => {
+                if let Some(image) = sprite.image(opacity) {
+                    let b = at(x, y, w, h);
+                    let _ = window.paint_image(b, b, Corners::default(), image, 0, false);
+                }
+            }
+        }
     }
-    MADE.with(|m| {
-        m.borrow_mut()
-            .entry(key)
-            .or_insert_with(|| Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Svg, svg.as_bytes().to_vec())))
-            .clone()
-    })
+}
+
+fn dot(x: f32, y: f32, size: f32, color: Hsla) -> Particle {
+    Particle::Dot { x, y, size, color }
+}
+
+fn rgba(c: u32, a: f32) -> Hsla {
+    Hsla::from(gpui::rgb(c)).opacity(a)
 }
 
 /// Rain falling slantwise in the street's light, and every few seconds the picture tearing: bands
 /// pulled sideways in cyan, red and yellow, as the game's glitches do.
-fn rain_and_glitches(t: f32, w: f32, h: f32) -> Vec<AnyElement> {
+fn rain_and_glitches(t: f32, w: f32, h: f32) -> Vec<Particle> {
     const SLANT: f32 = 0.22;
-    let streak = picture(
-        "rain",
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 32" width="16" height="64"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#bfefff" stop-opacity="0"/><stop offset="1" stop-color="#bfefff" stop-opacity="0.9"/></linearGradient></defs><path d="M7 0L1 32" stroke="url(#g)" stroke-width="1.4" stroke-linecap="round"/></svg>"##,
-    );
     let n = ((w * h / 14_000.) as u32).clamp(20, 110);
     let mut out = Vec::with_capacity(n as usize + 8);
     for i in 0..n {
@@ -693,16 +762,7 @@ fn rain_and_glitches(t: f32, w: f32, h: f32) -> Vec<AnyElement> {
         let span = h + len;
         let y = (hash(i, 3) * span + t * speed) % span - len;
         let x = (hash(i, 4) * (w + h * SLANT) - y * SLANT).rem_euclid(w + 40.) - 20.;
-        out.push(
-            gpui::img(streak.clone())
-                .absolute()
-                .left(px(x))
-                .top(px(y))
-                .w(px(len / 4.))
-                .h(px(len))
-                .opacity(0.18 + hash(i, 5) * 0.22)
-                .into_any_element(),
-        );
+        out.push(Particle::Sprite { sprite: Sprite::Rain, x, y, w: len / 4., h: len, opacity: 0.18 + hash(i, 5) * 0.22 });
     }
     // A glitch of a quarter of a second, every seven.
     const EVERY: f32 = 7.;
@@ -715,23 +775,14 @@ fn rain_and_glitches(t: f32, w: f32, h: f32) -> Vec<AnyElement> {
             let bh = 2. + hash(seed, 7) * 16.;
             let x = (hash(seed, 8) - 0.3) * w * 0.4;
             let colour = [0x02d7f2, 0xff003c, 0xfcee0a][(seed % 3) as usize];
-            out.push(
-                div()
-                    .absolute()
-                    .left(px(x))
-                    .top(px(y))
-                    .w(px(w * (0.3 + hash(seed, 9) * 0.7)))
-                    .h(px(bh))
-                    .bg(rgba(colour, 0.22 + hash(seed, 10) * 0.25))
-                    .into_any_element(),
-            );
+            out.push(Particle::Rect { x, y, w: w * (0.3 + hash(seed, 9) * 0.7), h: bh, color: rgba(colour, 0.22 + hash(seed, 10) * 0.25) });
         }
     }
     out
 }
 
 /// Snow drifting down over the city.
-fn snow(t: f32, w: f32, h: f32) -> Vec<AnyElement> {
+fn snow(t: f32, w: f32, h: f32) -> Vec<Particle> {
     let n = ((w * h / 11_000.) as u32).clamp(30, 120);
     (0..n)
         .map(|i| {
@@ -747,7 +798,7 @@ fn snow(t: f32, w: f32, h: f32) -> Vec<AnyElement> {
 }
 
 /// Embers rising from the valleys, flickering, gone before they reach the stars.
-fn embers(t: f32, w: f32, h: f32) -> Vec<AnyElement> {
+fn embers(t: f32, w: f32, h: f32) -> Vec<Particle> {
     let mut out = Vec::new();
     for i in 0..40u32 {
         let speed = 10. + hash(i, 1) * 22.;
@@ -766,38 +817,30 @@ fn embers(t: f32, w: f32, h: f32) -> Vec<AnyElement> {
 }
 
 /// Now and then a paper plane glides across the page.
-fn paper_plane(t: f32, w: f32, h: f32) -> Vec<AnyElement> {
+fn paper_plane(t: f32, w: f32, h: f32) -> Vec<Particle> {
     const EVERY: f32 = 22.;
     const FLIGHT: f32 = 7.;
     let (n, into) = ((t / EVERY).floor() as u32, t % EVERY);
     if into > FLIGHT {
         return Vec::new();
     }
-    let plane = picture(
-        "plane",
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 30" width="96" height="60"><path d="M2 14L46 2L18 28L16 18Z" fill="#fff" opacity="0.9"/><path d="M16 18L46 2L22 20Z" fill="#dfe6f2"/><path d="M16 18L18 28L22 20Z" fill="#b9c4d6"/></svg>"##,
-    );
     let p = into / FLIGHT;
     let x = -60. + p * (w + 120.);
     let y = h * (0.2 + hash(n, 1) * 0.5) + (p * 7.).sin() * 24. - p * 40.;
-    vec![gpui::img(plane).absolute().left(px(x)).top(px(y)).w(px(48.)).h(px(30.)).opacity(0.55).into_any_element()]
+    vec![Particle::Sprite { sprite: Sprite::Plane, x, y, w: 48., h: 30., opacity: 0.55 }]
 }
 
 /// Square clouds drifting slowly across the sky.
-fn clouds(t: f32, w: f32, h: f32) -> Vec<AnyElement> {
+fn clouds(t: f32, w: f32, h: f32) -> Vec<Particle> {
     let mut out = Vec::new();
     for i in 0..((w / 260.) as u32).clamp(3, 9) {
         let (cw, speed) = (BLOCK * (4. + (hash(i, 1) * 5.).floor()), 4. + hash(i, 2) * 6.);
         let x = (hash(i, 3) * (w + cw) + t * speed) % (w + cw) - cw;
         let y = (BLOCK * (1. + (hash(i, 4) * (h / BLOCK * 0.3)).floor())).min(h * 0.4);
-        let cloud = div()
-            .absolute()
-            .left(px(x))
-            .top(px(y))
-            .child(div().absolute().top(px(0.)).left(px(BLOCK)).w(px(cw - BLOCK * 2.)).h(px(BLOCK)).bg(rgba(0xffffff, 0.9)))
-            .child(div().absolute().top(px(BLOCK)).left(px(0.)).w(px(cw)).h(px(BLOCK)).bg(rgba(0xffffff, 0.9)))
-            .child(div().absolute().top(px(BLOCK * 2.)).left(px(0.)).w(px(cw)).h(px(BLOCK / 2.)).bg(rgba(0xffffff, 0.9)));
-        out.push(cloud.into_any_element());
+        let white = rgba(0xffffff, 0.9);
+        out.push(Particle::Rect { x: x + BLOCK, y, w: cw - BLOCK * 2., h: BLOCK, color: white });
+        out.push(Particle::Rect { x, y: y + BLOCK, w: cw, h: BLOCK, color: white });
+        out.push(Particle::Rect { x, y: y + BLOCK * 2., w: cw, h: BLOCK / 2., color: white });
     }
     out
 }
@@ -809,7 +852,7 @@ const SUPERNOVA: f32 = 9.;
 
 /// Sparks from the campfire, stars twinkling, now and then a scout launched from the tower
 /// across the sky, and at the end of each loop the Sun going supernova.
-fn campfire_and_sky(t: f32, w: f32, h: f32) -> Vec<AnyElement> {
+fn campfire_and_sky(t: f32, w: f32, h: f32) -> Vec<Particle> {
     let at = hearth(w, h);
     let mut out = Vec::new();
     for i in 0..26u32 {
@@ -842,18 +885,14 @@ fn campfire_and_sky(t: f32, w: f32, h: f32) -> Vec<AnyElement> {
         if p > 0.45 {
             let q = (p - 0.45) / 0.55;
             let ring = q * w.max(h) * 2.4;
-            out.push(
-                div()
-                    .absolute()
-                    .left(px(sx - ring / 2.))
-                    .top(px(sy - ring / 2.))
-                    .size(px(ring))
-                    .rounded_full()
-                    .border(px(10.))
-                    .border_color(rgba(0xd8f0ff, 0.5 * (1. - q)))
-                    .bg(rgba(0x9fd6ff, 0.12 * (1. - q)))
-                    .into_any_element(),
-            );
+            out.push(Particle::Ring {
+                x: sx,
+                y: sy,
+                size: ring,
+                edge: 10.,
+                edge_color: rgba(0xd8f0ff, 0.5 * (1. - q)),
+                fill: rgba(0x9fd6ff, 0.12 * (1. - q)),
+            });
         }
     }
     out
@@ -866,24 +905,38 @@ mod tests {
     #[test]
     fn every_picture_parses() {
         let renderer = gpui::SvgRenderer::new(std::sync::Arc::new(()));
-        for (scene, _) in crate::theme::scenes() {
+        for scene in Scene::ALL {
             if let Some(svg) = art(scene, 1240., 820.) {
-                renderer.parse_svg(svg.as_bytes()).unwrap_or_else(|e| panic!("{scene}: {e}"));
+                renderer.parse_svg(svg.as_bytes()).unwrap_or_else(|e| panic!("{scene:?}: {e}"));
             }
+            assert_eq!(art(scene, 400., 300.).is_some(), scene.spec().art, "{scene:?}");
         }
     }
 
     #[test]
     fn the_sun_goes_supernova_at_the_end_of_each_loop() {
-        let quiet = particles("outerwilds", 100., 1200., 800.).len();
-        assert_eq!(particles("outerwilds", LOOP - SUPERNOVA - 1., 1200., 800.).len(), quiet);
+        let at = |t: f32| particles(Scene::OuterWilds, t, 1200., 800.);
+        let quiet = at(100.).len();
+        assert_eq!(at(LOOP - SUPERNOVA - 1.).len(), quiet);
         // The blue Sun, then the Sun and its wave.
-        assert_eq!(particles("outerwilds", LOOP - 8., 1200., 800.).len(), quiet + 1);
-        assert_eq!(particles("outerwilds", 2. * LOOP - 2., 1200., 800.).len(), quiet + 2);
+        assert_eq!(at(LOOP - 8.).len(), quiet + 1);
+        let end = at(2. * LOOP - 2.);
+        assert_eq!(end.len(), quiet + 2);
+        assert!(matches!(end.last(), Some(Particle::Ring { edge: 10., .. })));
+    }
+
+    #[test]
+    fn the_sprites_draw() {
+        for sprite in [Sprite::Rain, Sprite::Plane] {
+            let image = sprite.image(0.3).expect("drawn");
+            assert!(image.size(0).width.0 > 0);
+            assert!(Arc::ptr_eq(&image, &sprite.image(0.301).unwrap()), "drawn once per step");
+        }
     }
 
     #[test]
     fn the_same_picture_every_time() {
-        assert_eq!(art("nightcity", 800., 600.), art("nightcity", 800., 600.));
+        assert_eq!(art(Scene::NightCity, 800., 600.), art(Scene::NightCity, 800., 600.));
+        assert_eq!(particles(Scene::Division, 3.5, 800., 600.), particles(Scene::Division, 3.5, 800., 600.));
     }
 }

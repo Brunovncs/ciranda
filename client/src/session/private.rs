@@ -10,6 +10,7 @@ use crate::dm::{KeyState, Next, Payload, SealError, Vault};
 use gpui::{Context, Task};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,11 +34,11 @@ pub struct Outgoing {
 fn seal_failed(e: SealError) -> ApiError {
     let code = e.code();
     let message = e.message().map(str::to_string).or_else(|| crate::core::api::friendly(code, &Value::Null)).unwrap_or_default();
-    ApiError { status: 0, code, message, body: Value::Null }
+    ApiError::local(code, message)
 }
 
 fn gone() -> ApiError {
-    ApiError { status: 0, code: ErrorCode::Offline, message: String::new(), body: Value::Null }
+    ApiError::local(ErrorCode::Offline, String::new())
 }
 
 impl Session {
@@ -161,7 +162,7 @@ impl Session {
                 let Ok(list) = got else { return };
                 s.vault.learn(list.keys);
                 s.blocked = list.blocked.into_iter().collect();
-                let me = s.me.id;
+                let me = s.me_id;
                 let news = s.background && s.dms_loaded;
                 let mut dms = HashMap::new();
                 for info in list.conversations {
@@ -190,9 +191,9 @@ impl Session {
         .detach();
     }
 
-    fn preview(&mut self, dm: &mut Dm, last: &SealedMessage) {
+    pub(super) fn preview(&mut self, dm: &mut Dm, last: &SealedMessage) {
         let m = self.vault.open_message(last, dm.peer);
-        dm.preview_mine = last.user_id == self.me.id;
+        dm.preview_mine = last.user_id == self.me_id;
         dm.preview = preview_of(&m, &self.display_name(Some(last.user_id), None), dm.preview_mine);
     }
 
@@ -220,6 +221,12 @@ impl Session {
         self.dms.get(&conversation).map(|d| d.peer)
     }
 
+    /// The conversation a private message is in, and the other person there.
+    fn conversation_of(&self, message: &Message) -> Option<(ConversationId, UserId)> {
+        let conversation = message.room().conversation()?;
+        Some((conversation, self.peer_of(conversation)?))
+    }
+
     /// The conversation with `user`, opened on the server if there is none yet.
     pub fn open_dm_with(&mut self, user: UserId, cx: &mut Context<Self>) -> Task<Result<ConversationId, ApiError>> {
         if let Some(id) = self.dm_with(user) {
@@ -230,7 +237,7 @@ impl Session {
             let info = core::run(async move { api.open_dm(user).await }).await?;
             this.update(cx, |s, cx| {
                 let id = info.id;
-                let peer = info.peer(s.me.id);
+                let peer = info.peer(s.me_id);
                 s.dms.entry(id).or_insert(Dm { info, peer, preview: String::new(), preview_mine: false });
                 s.vault.pin(peer);
                 cx.notify();
@@ -243,7 +250,7 @@ impl Session {
     /// History as the server pages it, opened.
     pub(super) fn open_history(&mut self, conversation: ConversationId, page: DmHistory) -> History {
         self.vault.learn(page.keys);
-        let me = self.me.id;
+        let me = self.me_id;
         let peer = self.peer_of(conversation).or_else(|| page.messages.iter().map(|m| m.user_id).find(|u| *u != me)).unwrap_or(me);
         self.vault.pin(peer);
         History { messages: page.messages.iter().map(|m| self.vault.open_message(m, peer)).collect(), pinned: Vec::new() }
@@ -272,15 +279,15 @@ impl Session {
     }
 
     /// Recounts what is unread after a read mark moved elsewhere.
-    fn recount(&mut self, conversation: ConversationId) {
-        let me = self.me.id;
+    pub(super) fn recount(&mut self, conversation: ConversationId) {
+        let me = self.me_id;
         let Some(dm) = self.dms.get_mut(&conversation) else { return };
         let read = dm.info.last_read_id;
         let counted = self.chats.get(&Room::Dm(conversation)).filter(|l| l.loaded && !l.stale).map(|l| {
             l.messages
                 .iter()
                 .filter(|m| m.id > read && m.user_id != Some(me))
-                .filter(|m| !m.private.as_ref().and_then(|p| p.call.as_ref()).is_some_and(|c| c.outcome == "ended"))
+                .filter(|m| !m.private.as_ref().and_then(|p| p.call.as_ref()).is_some_and(|c| c.outcome == CallOutcome::Ended))
                 .count() as u32
         });
         dm.info.unread = match counted {
@@ -296,19 +303,21 @@ impl Session {
     /// the refusal and seals again, once. Only to a key accepted here, as every sealing is (see
     /// `Vault::seal_message`): the keys in a refusal are the server's word, and a changed one
     /// nobody here accepted comes back as `KeyNotConfirmed`, with nothing sent.
-    fn send_sealed<T: Send + 'static>(
+    fn send_sealed<T, Fut>(
         &mut self,
         seal: impl Fn(&mut Vault) -> Result<Sealed, SealError> + 'static,
-        send: impl Fn(Api, Sealed) -> futures::future::BoxFuture<'static, Result<T, ApiError>> + Send + Sync + 'static,
+        send: impl Fn(Api, Sealed) -> Fut + 'static,
         cx: &mut Context<Self>,
-    ) -> Task<Result<T, ApiError>> {
-        let send = Arc::new(send);
+    ) -> Task<Result<T, ApiError>>
+    where
+        T: Send + 'static,
+        Fut: Future<Output = Result<T, ApiError>> + Send + 'static,
+    {
         cx.spawn(async move |this, cx| {
             for attempt in 0..2 {
                 let (sealed, api) = this.update(cx, |s, _| (seal(&mut s.vault), s.api.clone())).map_err(|_| gone())?;
                 let sealed = sealed.map_err(seal_failed)?;
-                let send = send.clone();
-                match core::run(async move { send(api, sealed).await }).await {
+                match core::run(send(api, sealed)).await {
                     Err(e) if e.code == ErrorCode::StaleKey && attempt == 0 => {
                         let keys = e.body.get("keys").cloned().and_then(list_of::<PublicKeyInfo>).unwrap_or_default();
                         let _ = this.update(cx, |s, _| keys.into_iter().for_each(|k| s.vault.key_changed(k)));
@@ -342,7 +351,7 @@ impl Session {
                 let api = api.clone();
                 let up = core::run(async move {
                     // Kept as it is uploaded, so your own picture draws without a round trip.
-                    cache.insert(&sealed, "application/octet-stream");
+                    let sealed = cache.put(sealed, "application/octet-stream").await;
                     api.upload_sealed(conversation, sealed).await
                 })
                 .await?;
@@ -357,7 +366,7 @@ impl Session {
                         move |v| v.seal_message(conversation, peer, &payload),
                         move |api, sealed| {
                             let hash = hash.clone();
-                            Box::pin(async move { api.send_dm(conversation, &sealed, hash.as_deref()).await.map(|_| ()) })
+                            async move { api.send_dm(conversation, &sealed, hash.as_deref()).await.map(|_| ()) }
                         },
                         cx,
                     )
@@ -369,8 +378,7 @@ impl Session {
 
     /// Replaces what one of your messages says, keeping its file and what it answers.
     pub fn edit_dm(&mut self, message: &Message, body: String, cx: &mut Context<Self>) -> Task<Result<(), ApiError>> {
-        let conversation = message.channel_id;
-        let Some(peer) = self.peer_of(conversation) else { return Task::ready(Err(gone())) };
+        let Some((conversation, peer)) = self.conversation_of(message) else { return Task::ready(Err(gone())) };
         let id = message.id;
         let private = message.private.clone().unwrap_or_default();
         // The message's own id, one more edit, and which message it is: an edit the server put on
@@ -379,7 +387,7 @@ impl Session {
             Payload { body, file: private.file, reply: message.reply.clone(), mid: private.mid, rev: private.rev + 1, of: Some(id) };
         self.send_sealed(
             move |v| v.seal_message(conversation, peer, &payload),
-            move |api, sealed| Box::pin(async move { api.edit_dm(id, &sealed).await.map(|_| ()) }),
+            move |api, sealed| async move { api.edit_dm(id, &sealed).await.map(|_| ()) },
             cx,
         )
     }
@@ -387,8 +395,7 @@ impl Session {
     /// Every text one of this conversation's messages has had, opened here, oldest first and the
     /// current one last. One that doesn't open here is left out.
     pub fn dm_versions(&mut self, message: &Message, cx: &mut Context<Self>) -> Task<Result<Vec<Version>, ApiError>> {
-        let conversation = message.channel_id;
-        let (Some(peer), Some(_)) = (self.peer_of(conversation), message.user_id) else { return Task::ready(Err(gone())) };
+        let (Some((_, peer)), Some(_)) = (self.conversation_of(message), message.user_id) else { return Task::ready(Err(gone())) };
         let (api, id) = (self.api.clone(), message.id);
         let current = Version { body: message.body.clone(), at: message.edited_at.unwrap_or(message.created_at) };
         let message = message.clone();
@@ -406,9 +413,8 @@ impl Session {
 
     /// Adds your `emoji` to a message, or takes it off if it is there.
     pub fn react_dm(&mut self, message: &Message, emoji: String, cx: &mut Context<Self>) -> Task<Result<(), ApiError>> {
-        let conversation = message.channel_id;
-        let Some(peer) = self.peer_of(conversation) else { return Task::ready(Err(gone())) };
-        let me = self.me.id;
+        let Some((conversation, peer)) = self.conversation_of(message) else { return Task::ready(Err(gone())) };
+        let me = self.me_id;
         let mut mine: Vec<String> = message.reactions.iter().filter(|r| r.user_ids.contains(&me)).map(|r| r.emoji.clone()).collect();
         match mine.iter().position(|e| *e == emoji) {
             Some(i) => {
@@ -423,7 +429,7 @@ impl Session {
         }
         self.send_sealed(
             move |v| v.seal_reactions(conversation, peer, id, &mine),
-            move |api, sealed| Box::pin(async move { api.react_dm(id, Some(&sealed)).await.map(|_| ()) }),
+            move |api, sealed| async move { api.react_dm(id, Some(&sealed)).await.map(|_| ()) },
             cx,
         )
     }
@@ -433,7 +439,7 @@ impl Session {
     pub fn clear_dm(&mut self, conversation: ConversationId, cx: &mut Context<Self>) {
         self.call(
             cx,
-            move |api| Box::pin(async move { api.clear_dm(conversation).await }),
+            move |api| async move { api.clear_dm(conversation).await },
             move |s, _, cx| {
                 s.forget_dm(conversation);
                 cx.notify();
@@ -441,7 +447,7 @@ impl Session {
         );
     }
 
-    fn forget_dm(&mut self, conversation: ConversationId) {
+    pub(super) fn forget_dm(&mut self, conversation: ConversationId) {
         let room = Room::Dm(conversation);
         self.dms.remove(&conversation);
         self.chats.remove(&room);
@@ -474,7 +480,7 @@ impl Session {
     pub fn set_blocked(&mut self, user: UserId, blocked: bool, cx: &mut Context<Self>) {
         self.call(
             cx,
-            move |api| Box::pin(async move { api.set_blocked(user, blocked).await }),
+            move |api| async move { api.set_blocked(user, blocked).await },
             |s, list, cx| {
                 s.blocked = list.into_iter().collect();
                 cx.notify();
@@ -503,7 +509,7 @@ impl Session {
         for id in before.keys().filter(|id| !self.calls.contains_key(id)) {
             cx.emit(SessionEvent::CallChanged(*id));
         }
-        let me = self.me.id;
+        let me = self.me_id;
         for (id, call) in &self.calls {
             if !before.contains_key(id) && call.state == CallPhase::Ringing && call.callee_id == me {
                 cx.emit(SessionEvent::Ringing(*id));
@@ -513,137 +519,8 @@ impl Session {
         }
     }
 
-    // Pushes.
-
-    /// Handles a push about private conversations and calls; false if it is about something else.
-    pub(super) fn on_private_push(&mut self, kind: &str, v: &Value, cx: &mut Context<Self>) -> bool {
-        let field = |key: &str| v.get(key).cloned().unwrap_or(Value::Null);
-        let int = |key: &str| v.get(key).and_then(Value::as_i64).unwrap_or(-1);
-        match kind {
-            "keys:changed" => {
-                if let Ok(key) = serde_json::from_value::<PublicKeyInfo>(field("key")) {
-                    let mine = key.user_id == self.me.id;
-                    self.vault.key_changed(key);
-                    if mine && !self.vault.ready() {
-                        // Made on another computer: ask for it, so the recovery key can open it here.
-                        self.start_private(cx);
-                    }
-                }
-            }
-            "dm:message" => {
-                let (Ok(m), Ok(info)) = (
-                    serde_json::from_value::<SealedMessage>(field("message")),
-                    serde_json::from_value::<Conversation>(field("conversation")),
-                ) else {
-                    return true;
-                };
-                let unknown = self.vault.unknown(m.sender_key.into_iter().chain(m.recipient_key));
-                if unknown.is_empty() {
-                    self.dm_arrived(m, info, cx);
-                } else {
-                    // Sealed to a key not seen yet: fetch it, then open the message. A failed fetch
-                    // is tried again a couple of times, or the message would stay unreadable here.
-                    let api = self.api.clone();
-                    cx.spawn(async move |this, cx| {
-                        let mut keys = Vec::new();
-                        for wait in [0, 1, 3] {
-                            cx.background_executor().timer(Duration::from_secs(wait)).await;
-                            let (api, unknown) = (api.clone(), unknown.clone());
-                            if let Ok(got) = core::run(async move { api.lookup_keys(&unknown).await }).await {
-                                keys = got;
-                                break;
-                            }
-                        }
-                        let _ = this.update(cx, |s, cx| {
-                            s.vault.learn(keys);
-                            s.dm_arrived(m, info, cx);
-                        });
-                    })
-                    .detach();
-                }
-            }
-            "dm:updated" => {
-                if let Ok(m) = serde_json::from_value::<SealedMessage>(field("message"))
-                    && let Some(peer) = self.peer_of(m.conversation_id)
-                {
-                    let opened = self.vault.open_message(&m, peer);
-                    if let Some(dm) = self.dms.get_mut(&m.conversation_id)
-                        && dm.info.last.as_ref().is_some_and(|l| l.id == m.id)
-                    {
-                        dm.info.last = Some(m.clone());
-                        let mut dm = dm.clone();
-                        self.preview(&mut dm, &m);
-                        self.dms.insert(m.conversation_id, dm);
-                    }
-                    if let Some(log) = self.chats.get_mut(&Room::Dm(m.conversation_id)) {
-                        log.push(LogOp::Updated(opened));
-                    }
-                }
-            }
-            "dm:deleted" => {
-                if let Some(log) = self.chats.get_mut(&Room::Dm(int("conversationId"))) {
-                    log.push(LogOp::Deleted(int("id")));
-                }
-            }
-            "dm:reactions" => {
-                let (id, conversation) = (int("id"), int("conversationId"));
-                if let (Some(peer), Some(sealed)) = (self.peer_of(conversation), list_of::<SealedReaction>(field("reactions"))) {
-                    let reactions = self.vault.open_reactions(conversation, peer, id, &sealed);
-                    if let Some(log) = self.chats.get_mut(&Room::Dm(conversation)) {
-                        log.push(LogOp::Reactions(id, reactions));
-                    }
-                }
-            }
-            "dm:read" => {
-                let conversation = int("conversationId");
-                if let Some(dm) = self.dms.get_mut(&conversation) {
-                    dm.info.last_read_id = dm.info.last_read_id.max(int("lastReadId"));
-                    self.recount(conversation);
-                }
-            }
-            // Deleted on this computer or another one of yours.
-            "dm:cleared" => self.forget_dm(int("conversationId")),
-            "dm:blocks" => {
-                if let Some(list) = list_of::<UserId>(field("blocked")) {
-                    self.blocked = list.into_iter().collect();
-                }
-            }
-            "call:state" => {
-                let Ok(call) = serde_json::from_value::<CallInfo>(field("call")) else { return true };
-                let id = call.conversation_id;
-                if call.state == CallPhase::Ended {
-                    self.call_outcomes.insert(id, call.outcome.clone().unwrap_or_default());
-                    self.calls.remove(&id);
-                    self.call_rosters.remove(&id);
-                } else {
-                    let fresh = !self.calls.contains_key(&id);
-                    let ringing_me = call.state == CallPhase::Ringing && call.callee_id == self.me.id;
-                    self.calls.insert(id, call);
-                    if fresh && ringing_me {
-                        cx.emit(SessionEvent::Ringing(id));
-                    }
-                }
-                cx.emit(SessionEvent::CallChanged(id));
-            }
-            "call:roster" => {
-                let id = int("conversationId");
-                if let Some(roster) = list_of::<Member>(field("roster")) {
-                    if self.calls.contains_key(&id) || !roster.is_empty() {
-                        self.call_rosters.insert(id, roster);
-                    } else {
-                        self.call_rosters.remove(&id);
-                    }
-                    cx.emit(SessionEvent::Roster(Place::Call(id)));
-                }
-            }
-            _ => return false,
-        }
-        cx.notify();
-        true
-    }
-
-    fn dm_arrived(&mut self, m: SealedMessage, info: Conversation, cx: &mut Context<Self>) {
-        let me = self.me.id;
+    pub(super) fn dm_arrived(&mut self, m: SealedMessage, info: Conversation, cx: &mut Context<Self>) {
+        let me = self.me_id;
         let id = info.id;
         let peer = info.peer(me);
         let room = Room::Dm(id);
@@ -662,7 +539,7 @@ impl Session {
             self.preview(&mut dm, &m);
         }
         // A call both of you were on is not news to either; a missed one is.
-        let answered = m.meta.as_ref().is_some_and(|c| c.outcome == "ended");
+        let answered = m.meta.as_ref().is_some_and(|c| c.outcome == CallOutcome::Ended);
         if !mine && away && !answered && !again {
             dm.info.unread += 1;
         }
@@ -688,9 +565,9 @@ pub fn preview_of(m: &Message, sender: &str, mine: bool) -> String {
     let p = m.private.clone().unwrap_or_default();
     let text = if let Some(call) = &p.call {
         crate::dm::call_line(call, sender, mine)
-    } else if p.out_of_place {
+    } else if p.out_of_place() {
         tr!("Message refused: it isn't where it was sent", "Mensagem recusada: ela não está onde foi enviada").into()
-    } else if p.unreadable {
+    } else if p.unreadable() {
         tr!("Message protected with a key this computer doesn't have", "Mensagem protegida com uma chave que este computador não tem")
             .into()
     } else if m.body.trim().is_empty() {

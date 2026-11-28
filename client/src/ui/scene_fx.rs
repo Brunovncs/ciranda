@@ -8,13 +8,13 @@
 
 use super::{backdrop, scene_art};
 use crate::prefs::prefs;
-use crate::theme;
-use gpui::{Context, IntoElement, ParentElement, Render, RenderImage, Styled, Task, Window, div, img};
+use crate::theme::{self, Scene};
+use gpui::{Context, IntoElement, ParentElement, Render, RenderImage, Styled, Task, Window, canvas, div, img};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The picture drawn for one scene at one size.
-type Key = (&'static str, u32, u32, u32);
+type Key = (Scene, u32, u32, u32);
 
 pub struct SceneFx {
     start: Instant,
@@ -64,7 +64,7 @@ impl SceneFx {
 
     /// The picture for `scene` at this size: the one ready, while a new one is drawn when the
     /// size settles (to the nearest 32 pixels, so resizing does not draw at every step).
-    fn art(&mut self, scene: &'static str, w: f32, h: f32, scale: f32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+    fn art(&mut self, scene: Scene, w: f32, h: f32, scale: f32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         let q = |v: f32| ((v / 32.).ceil() * 32.).max(32.) as u32;
         let key = (scene, q(w), q(h), (scale * 100.).round() as u32);
         let ready = self.art.as_ref().filter(|(k, _)| k.0 == scene).map(|(_, i)| i.clone());
@@ -109,7 +109,7 @@ impl SceneFx {
 
 /// `scene`'s picture laid out for an area `size` (logical pixels) and drawn `pixels` big. Slow
 /// for a window: off the main thread.
-pub fn draw(scene: &str, (w, h): (f32, f32), (pw, ph): (i32, i32)) -> Option<Arc<RenderImage>> {
+pub fn draw(scene: Scene, (w, h): (f32, f32), (pw, ph): (i32, i32)) -> Option<Arc<RenderImage>> {
     let svg = scene_art::art(scene, w, h)?;
     let renderer = gpui::SvgRenderer::new(Arc::new(()));
     let tree = renderer.parse_svg(svg.as_bytes()).ok()?;
@@ -117,29 +117,24 @@ pub fn draw(scene: &str, (w, h): (f32, f32), (pw, ph): (i32, i32)) -> Option<Arc
     renderer.render_parsed(&tree, gpui::SvgSize::ExactSize(size)).ok()
 }
 
-/// Whether `scene`'s picture lies under the page's darkening.
-pub fn under_the_page(scene: &str) -> bool {
-    scene_art::under_the_page(scene)
-}
-
 impl Render for SceneFx {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme::current();
         let layer = div().absolute().inset_0();
-        let Some(b) = t.backdrop else {
+        let (Some(b), Some(scene)) = (t.backdrop, t.scene) else {
             self.forget(cx);
             return layer;
         };
         let size = window.viewport_size();
         let (w, h): (f32, f32) = (size.width.into(), size.height.into());
-        let scene = t.scene.unwrap_or("");
-        let art = if scene_art::has_art(scene) {
+        let spec = scene.spec();
+        let art = if spec.art {
             self.art(scene, w, h, window.scale_factor(), cx)
         } else {
             self.forget(cx);
             None
         };
-        let fps = scene_art::fps(scene);
+        let fps = spec.fps;
         let effects = fps.is_some() && prefs(cx).theme_effects;
         let live = effects && !cx.reduce_motion() && window.is_window_active();
         if live != self.live {
@@ -156,16 +151,21 @@ impl Render for SceneFx {
         let moving = if effects { scene_art::particles(scene, self.now(), w, h) } else { Vec::new() };
         // A world in daylight is darkened with the page so text reads over it; a night scene is
         // drawn dark already, and goes over the page so its lights stay bright.
-        let under = scene_art::under_the_page(scene);
+        let under = spec.art_under;
         let (art_under, art_over) = if under { (art, None) } else { (None, art) };
         let (behind, front) = if under { (moving, Vec::new()) } else { (Vec::new(), moving) };
         let picture = |a: Arc<RenderImage>| img(a).absolute().inset_0().size_full();
+        // One canvas paints them all, rather than an element each laid out on every tick.
+        let painted = |moving: Vec<scene_art::Particle>| {
+            (!moving.is_empty())
+                .then(|| canvas(|_, _, _| {}, move |bounds, _, window, _| scene_art::paint(&moving, bounds, window)).absolute().inset_0())
+        };
         layer
             .child(backdrop::fill(b, w, h, cx))
             .children(art_under.map(picture))
-            .children(behind)
+            .children(painted(behind))
             .child(div().absolute().inset_0().bg(t.base))
             .children(art_over.map(picture))
-            .children(front)
+            .children(painted(front))
     }
 }

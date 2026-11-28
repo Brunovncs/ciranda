@@ -29,15 +29,9 @@ impl Settings {
             .flex_col()
             .gap(px(18.))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
+                card(t)
                     .gap(px(10.))
                     .p(px(14.))
-                    .rounded(px(radius::CARD))
-                    .bg(t.layer)
-                    .border_1()
-                    .border_color(t.stroke)
                     .child(div().flex().items_center().gap(px(8.)).child(icon(glyph, 16., color)).child(body(status, t.text)))
                     .child(caption(
                         tr!(

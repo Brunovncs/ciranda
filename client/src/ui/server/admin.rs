@@ -5,21 +5,22 @@
 //! the owner may do is still shown to admins, locked with the reason, so they know it exists and
 //! whom to ask.
 
-use super::{account, emoji_picker, stage};
+use super::channel_actions::{arrangement, delete_channel, delete_group, edit_channel, new_channel, new_group, rename_group};
+use super::{account, emoji_picker, fire, stage};
 use crate::core::api::ApiError;
 use crate::core::types::*;
 use crate::core::{self};
 use crate::prefs::{prefs, set_prefs};
-use crate::session::{Picture, Session};
+use crate::session::{Person, Picture, Session};
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{Theme, current, px, radius, text};
-use crate::ui::overlay::{self, Ask, Dismiss, Field, dialog_card, toast};
+use crate::ui::overlay::{self, Ask, Dismiss, Field, Prompt, dialog_card, toast};
 use crate::widgets::*;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, AppContext, Context, CursorStyle, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, PathPromptOptions, Render, RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage,
-    Subscription, Window, div, img,
+    AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, ObjectFit,
+    ParentElement, PathPromptOptions, Render, RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription,
+    Window, div, img,
 };
 use std::rc::Rc;
 use std::sync::Arc;
@@ -77,9 +78,7 @@ pub fn entry(name: String, role: Role, t: &Theme, cx: &mut Context<super::Server
     if !role.is_admin() {
         return title(name, t.text).into_any_element();
     }
-    let hover = t.layer_hover;
-    div()
-        .id("server-admin")
+    pressable("server-admin", Some(t.layer_hover), t)
         .flex()
         .items_center()
         .gap(px(7.))
@@ -87,8 +86,6 @@ pub fn entry(name: String, role: Role, t: &Theme, cx: &mut Context<super::Server
         .px(px(8.))
         .ml(px(-6.))
         .rounded(px(radius::INNER + 1.))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover))
         .child(title(name, t.text))
         // Centred on the letters rather than on the line box, whose descender room sits below them.
         .child(icon("settings", 15., t.text2).relative().top(px(1.5)))
@@ -104,7 +101,7 @@ pub fn open(session: Entity<Session>, window: &mut Window, cx: &mut App) {
 
 impl ServerAdmin {
     fn new(session: Entity<Session>, cx: &mut Context<Self>) -> ServerAdmin {
-        let shown_name = session.read(cx).server_name.clone();
+        let shown_name = session.read(cx).server_name().to_string();
         let name = cx.new(|cx| {
             let mut f = TextField::new(cx, false, 32);
             f.set_text(&shown_name, cx);
@@ -116,7 +113,7 @@ impl ServerAdmin {
             f
         });
         let search = cx.new(|cx| TextField::new(cx, false, 40).placeholder(tr!("Find someone", "Encontrar alguém")));
-        let shown_max_file = session.read(cx).server_info.as_ref().and_then(|i| i.max_file_bytes).map(megabytes).unwrap_or_default();
+        let shown_max_file = session.read(cx).server_info().and_then(|i| i.max_file_bytes).map(megabytes).unwrap_or_default();
         let max_file = cx.new(|cx| {
             let mut f = TextField::new(cx, false, 6);
             f.set_text(&shown_max_file, cx);
@@ -140,7 +137,7 @@ impl ServerAdmin {
         session.update(cx, |s, cx| {
             s.call(
                 cx,
-                |api| Box::pin(async move { api.server().await }),
+                |api| async move { api.server().await },
                 |s, info, cx| {
                     s.set_server_info(info, cx);
                     cx.notify();
@@ -180,7 +177,7 @@ impl ServerAdmin {
     fn on_session(&mut self, cx: &mut Context<Self>) {
         let (role, name, max_file) = {
             let s = self.session.read(cx);
-            (s.me.role, s.server_name.clone(), s.server_info.as_ref().and_then(|i| i.max_file_bytes).map(megabytes).unwrap_or_default())
+            (s.me().role, s.server_name().to_string(), s.server_info().and_then(|i| i.max_file_bytes).map(megabytes).unwrap_or_default())
         };
         if max_file != self.shown_max_file {
             if self.max_file.read(cx).text() == self.shown_max_file {
@@ -203,7 +200,7 @@ impl ServerAdmin {
     }
 
     fn save_name(&mut self, cx: &mut Context<Self>) {
-        if self.session.read(cx).me.role != Role::Owner {
+        if self.session.read(cx).me().role != Role::Owner {
             return;
         }
         let name = self.name.read(cx).text().trim().to_string();
@@ -214,7 +211,7 @@ impl ServerAdmin {
         self.session.update(cx, |s, cx| {
             s.call(
                 cx,
-                move |api| Box::pin(async move { api.update_server(&name, None).await }),
+                move |api| async move { api.update_server(&name, None).await },
                 |s, info, cx| {
                     s.set_server_info(info, cx);
                     toast(tr!("Server renamed.", "Servidor renomeado."), cx);
@@ -227,10 +224,10 @@ impl ServerAdmin {
     /// The largest file anybody may send, typed in MB.
     fn save_max_file(&mut self, cx: &mut Context<Self>) {
         let s = self.session.read(cx);
-        if s.me.role != Role::Owner {
+        if s.me().role != Role::Owner {
             return;
         }
-        let limit = s.server_info.as_ref().and_then(|i| i.max_file_limit).unwrap_or(2 << 30);
+        let limit = s.server_info().and_then(|i| i.max_file_limit).unwrap_or(2 << 30);
         let typed = self.max_file.read(cx).text().trim().replace(',', ".");
         let bytes = typed.parse::<f64>().ok().filter(|mb| mb.is_finite()).map(|mb| (mb * (1u64 << 20) as f64).round() as u64);
         let Some(bytes) = bytes.filter(|b| (1 << 20..=limit).contains(b)) else {
@@ -240,9 +237,9 @@ impl ServerAdmin {
         self.session.update(cx, |s, cx| {
             s.call(
                 cx,
-                move |api| Box::pin(async move { api.set_max_file_bytes(Some(bytes)).await }),
+                move |api| async move { api.set_max_file_bytes(Some(bytes)).await },
                 |s, info, cx| {
-                    let shown = info.max_file_bytes.map(byte_size).unwrap_or_default();
+                    let shown = info.max_file_bytes.map(human_size).unwrap_or_default();
                     s.set_server_info(info, cx);
                     toast(trf!("Files can now be up to {}.", "Agora os arquivos podem ter até {}.", shown), cx);
                     cx.notify();
@@ -276,11 +273,11 @@ impl ServerAdmin {
         Ask::confirm_action(heading, text, ok, window, cx, move |_, cx| {
             let (password, door) = (password.clone(), door.clone());
             session.update(cx, |s, cx| {
-                let name = s.server_name.clone();
+                let name = s.server_name().to_string();
                 let sent = password.clone();
                 s.call(
                     cx,
-                    move |api| Box::pin(async move { api.update_server(&name, Some(&sent)).await }),
+                    move |api| async move { api.update_server(&name, Some(&sent)).await },
                     move |s, info, cx| {
                         // This window keeps working: it now knocks with the new key.
                         s.api.set_server(&s.api.base(), &password);
@@ -318,14 +315,9 @@ impl ServerAdmin {
             let Ok(Ok(Some(paths))) = paths.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
             let got = core::run(async move {
-                let bytes = account::avatar_jpeg(&path).map_err(|message| ApiError {
-                    status: 0,
-                    code: ErrorCode::Unknown,
-                    message,
-                    body: Default::default(),
-                })?;
+                let bytes = account::avatar_jpeg(&path).map_err(|message| ApiError::local(ErrorCode::Unknown, message))?;
                 // Already here, so the top bar and the rail need not download it.
-                cache.insert(&bytes, "image/jpeg");
+                let bytes = cache.put(bytes, "image/jpeg").await;
                 let up = api.upload(bytes, "image/jpeg").await?;
                 api.set_server_icon(Some(&up.hash)).await
             })
@@ -362,17 +354,17 @@ impl ServerAdmin {
     // Sections.
 
     fn overview(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let picture = self.session.update(cx, |s, cx| s.server_picture(cx));
+        let picture = self.session.read(cx).server_picture();
         let s = self.session.read(cx);
-        let has_icon = s.server_icon.is_some();
-        let owner = s.me.role == Role::Owner;
-        let info = s.server_info.clone();
-        let current_name = s.server_name.clone();
-        let in_voice: usize = s.rosters.values().map(Vec::len).sum();
+        let has_icon = s.server_icon().is_some();
+        let owner = s.me().role == Role::Owner;
+        let info = s.server_info().cloned();
+        let current_name = s.server_name().to_string();
+        let in_voice: usize = s.rosters().values().map(Vec::len).sum();
         let text_channels = s.channels.iter().filter(|c| c.kind == ChannelKind::Text).count();
         let voice_channels = s.channels.len() - text_channels;
         let stats = [
-            (tr!("Members", "Membros"), s.users.len(), trf!("{} online", "{} online", s.online.len())),
+            (tr!("Members", "Membros"), s.users().len(), trf!("{} online", "{} online", s.online().len())),
             (tr!("In voice", "Na voz"), in_voice, tr!("right now", "agora").to_string()),
             (
                 tr!("Channels", "Canais"),
@@ -532,7 +524,7 @@ impl ServerAdmin {
                         .gap(px(10.))
                         .child(icon("paperclip", 16., t.text2))
                         .child(div().flex_1().child(body(tr!("Largest file", "Maior arquivo"), t.text)))
-                        .child(chip(byte_size(max), t.text2)),
+                        .child(chip(human_size(max), t.text2)),
                 )
                 .child(caption(
                     tr!(
@@ -574,7 +566,9 @@ impl ServerAdmin {
                     .border_1()
                     .border_color(t.stroke)
                     .child(label(name, t))
-                    .child(div().text_size(px(22.)).line_height(px(28.)).font_weight(gpui::FontWeight::SEMIBOLD).child(n.to_string()))
+                    .child(
+                        div().text_size(px(text::HERO.0)).line_height(px(28.)).font_weight(gpui::FontWeight::SEMIBOLD).child(n.to_string()),
+                    )
                     .child(caption(sub, t.text3)),
             );
         }
@@ -602,21 +596,14 @@ impl ServerAdmin {
                     .child(label(tr!("Storage", "Armazenamento"), t))
                     .child(
                         div()
-                            .text_size(px(22.))
+                            .text_size(px(text::HERO.0))
                             .line_height(px(28.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(byte_size(st.used_bytes)),
+                            .child(human_size(st.used_bytes)),
                     )
-                    .child(
-                        div()
-                            .h(px(4.))
-                            .my(px(2.))
-                            .rounded(px(2.))
-                            .bg(t.well)
-                            .child(div().h_full().rounded(px(2.)).bg(fill).w(gpui::relative(used))),
-                    )
+                    .child(progress_bar(used, 4., fill, t).my(px(2.)))
                     .child(caption(
-                        trf!("of {} for files and pictures", "de {} para arquivos e imagens", byte_size(st.quota_bytes)),
+                        trf!("of {} for files and pictures", "de {} para arquivos e imagens", human_size(st.quota_bytes)),
                         t.text3,
                     )),
             );
@@ -638,33 +625,37 @@ impl ServerAdmin {
     fn members(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let q = self.search.read(cx).text().trim().to_lowercase();
         let s = self.session.read(cx);
-        let me = s.me.clone();
+        let me = s.me().clone();
         let rank = |r: Role| match r {
             Role::Owner => 0,
             Role::Admin => 1,
             Role::Member => 2,
         };
-        let mut users: Vec<User> =
-            s.users.values().filter(|u| q.is_empty() || u.name().to_lowercase().contains(&q) || u.nickname.contains(&q)).cloned().collect();
-        users.sort_by_key(|u| (rank(u.role), !s.online.contains(&u.id), u.name().to_lowercase()));
-        let total = s.users.len();
+        let people = s.people();
+        // The index is online first and then by name, so a stable sort by role keeps that order
+        // within each.
+        let mut found: Vec<&Person> = people.all.iter().filter(|p| p.matches(&q)).collect();
+        found.sort_by_key(|p| rank(p.role));
+        let total = people.all.len();
 
         let mut list = div().flex().flex_col().gap(px(2.));
         let mut last_role = None;
-        for u in &users {
-            if last_role != Some(u.role) {
-                last_role = Some(u.role);
-                let count = users.iter().filter(|x| x.role == u.role).count();
-                let heading = match u.role {
+        for p in &found {
+            if last_role != Some(p.role) {
+                last_role = Some(p.role);
+                let count = found.iter().filter(|x| x.role == p.role).count();
+                let heading = match p.role {
                     Role::Owner => tr!("Owner", "Dono"),
                     Role::Admin => tr!("Admins", "Admins"),
                     Role::Member => tr!("Members", "Membros"),
                 };
                 list = list.child(div().px(px(4.)).pt(px(12.)).pb(px(4.)).child(label(format!("{heading} · {count}"), t)));
             }
-            list = list.child(self.member_row(u, &me, t, cx));
+            if let Some(u) = self.session.read(cx).users().get(&p.id).cloned() {
+                list = list.child(self.member_row(&u, p.online, p.voice, &me, t, cx));
+            }
         }
-        if users.is_empty() {
+        if found.is_empty() {
             list = list.child(div().py(px(16.)).child(caption(tr!("Nobody matches that.", "Ninguém encontrado."), t.text3)));
         }
 
@@ -710,44 +701,23 @@ impl ServerAdmin {
             .into_any_element()
     }
 
-    fn member_row(&mut self, u: &User, me: &User, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let img = self.session.update(cx, |s, cx| s.avatar(u.id, cx));
+    #[allow(clippy::too_many_arguments)]
+    fn member_row(&mut self, u: &User, online: bool, voice: Option<ChannelId>, me: &User, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let s = self.session.read(cx);
-        let online = s.online.contains(&u.id);
-        let voice =
-            s.rosters.iter().find(|(_, r)| r.iter().any(|m| m.user_id == u.id)).and_then(|(id, _)| s.channel(*id)).map(|c| c.name.clone());
+        let img = s.avatar(u.id);
+        let voice = voice.and_then(|id| s.channel(id)).map(|c| c.name.clone());
         let open = self.picked == Some(u.id);
         let id = u.id;
-        let hover = t.layer_hover;
         let (presence, presence_color) = match (&voice, online) {
             (Some(name), _) => (trf!("In {}", "Em {}", name), t.accent),
             (None, true) => (tr!("Online", "Online").to_string(), t.success),
             (None, false) => (tr!("Offline", "Offline").to_string(), t.text3),
         };
-        let row = div()
-            .id(("admin-member", u.id as u64))
-            .flex()
-            .items_center()
+        let row = list_row(("admin-member", u.id as u64), open, t)
             .gap(px(12.))
             .h(px(52.))
-            .px(px(10.))
             .rounded(px(radius::CONTROL))
-            .cursor_pointer()
-            .when(open, |d| d.bg(t.layer_hover))
-            .when(!open, |d| d.hover(move |s| s.bg(hover)))
-            .child(div().relative().child(avatar(u.name(), img, 34., None)).when(online, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .right(px(-2.))
-                        .bottom(px(-2.))
-                        .size(px(12.))
-                        .rounded_full()
-                        .border_2()
-                        .border_color(t.pane)
-                        .bg(if voice.is_some() { t.accent } else { t.success }),
-                )
-            }))
+            .child(presence_avatar(u.name(), img, 34., online.then_some(if voice.is_some() { t.accent } else { t.success }), t))
             .child(
                 div()
                     .flex()
@@ -759,7 +729,13 @@ impl ServerAdmin {
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .child(div().truncate().text_size(px(14.)).font_weight(gpui::FontWeight::MEDIUM).child(u.name().to_string()))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(text::BODY.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .child(u.name().to_string()),
+                            )
                             .when(u.id == me.id, |d| d.child(mono(tr!("(you)", "(você)"), t.text3))),
                     )
                     .child(mono(format!("@{}", u.nickname), t.text3)),
@@ -923,7 +899,7 @@ impl ServerAdmin {
         let s = self.session.read(cx);
         let layout: Vec<(Option<Group>, Vec<Channel>)> =
             s.layout().into_iter().map(|(g, cs)| (g.cloned(), cs.into_iter().cloned().collect())).collect();
-        let unlocked = s.unlocked.clone();
+        let unlocked = s.unlocked().clone();
         let (group_ids, order) = arrangement(s);
         let session = self.session.clone();
 
@@ -995,7 +971,7 @@ impl ServerAdmin {
                     .gap(px(8.))
                     .child(
                         icon_label_button("new-channel", "plus", tr!("New channel", "Novo canal"), Kind::Standard, t)
-                            .on_click(move |_, window, cx| new_channel(&s1, window, cx)),
+                            .on_click(move |_, window, cx| new_channel(&s1, false, window, cx)),
                     )
                     .child(
                         icon_label_button("new-group", "plus", tr!("New group", "Novo grupo"), Kind::Subtle, t)
@@ -1016,7 +992,7 @@ impl ServerAdmin {
         let count = emojis.len();
         let mut grid = div().flex().flex_wrap().gap(px(8.));
         for e in emojis {
-            let face = match self.session.update(cx, |s, cx| s.picture(&e.hash, cx)) {
+            let face = match self.session.read(cx).picture(&e.hash) {
                 Picture::Ready(image) => img(image).size(px(32.)).object_fit(ObjectFit::Contain).into_any_element(),
                 _ => div().size(px(32.)).rounded(px(6.)).bg(t.control).into_any_element(),
             };
@@ -1058,11 +1034,7 @@ impl ServerAdmin {
                                 tr!("Remove", "Remover"),
                                 window,
                                 cx,
-                                move |_, cx| {
-                                    session.update(cx, |s, cx| {
-                                        s.call(cx, move |api| Box::pin(async move { api.delete_emoji(id).await }), |_, _, _| {})
-                                    })
-                                },
+                                move |_, cx| fire(&session, cx, move |api| async move { api.delete_emoji(id).await }),
                             );
                         },
                     )),
@@ -1101,7 +1073,7 @@ impl ServerAdmin {
     fn soundboard(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let clips = self.session.read(cx).clips.clone();
         let order: Vec<i64> = clips.iter().map(|c| c.id).collect();
-        let gain = prefs(cx).soundpad_volume as f32 / 100.;
+        let gain = crate::media::audio::gain_from_percent(prefs(cx).soundpad_volume);
         let mut list = div().flex().flex_col().gap(px(6.));
         for (i, c) in clips.iter().enumerate() {
             let s = self.session.clone();
@@ -1121,7 +1093,12 @@ impl ServerAdmin {
                     .border_1()
                     .border_color(t.stroke)
                     .child(
-                        div().w(px(28.)).flex().justify_center().text_size(px(20.)).child(c.emoji.clone().unwrap_or_else(|| "🔊".into())),
+                        div()
+                            .w(px(28.))
+                            .flex()
+                            .justify_center()
+                            .text_size(px(text::HEADLINE.0))
+                            .child(c.emoji.clone().unwrap_or_else(|| "🔊".into())),
                     )
                     .child(
                         div().flex().flex_col().flex_1().min_w(px(0.)).child(div().truncate().child(body(c.name.clone(), t.text))).child(
@@ -1185,31 +1162,21 @@ impl Render for ServerAdmin {
         let t = current();
         let (server_name, role) = {
             let s = self.session.read(cx);
-            (s.server_name.clone(), s.me.role)
+            (s.server_name().to_string(), s.me().role)
         };
         let nav =
             |id: &'static str, glyph: &'static str, text: &'static str, section: Section, this: &ServerAdmin, cx: &mut Context<Self>| {
                 let on = this.section == section;
-                let hover = t.layer_hover;
-                div()
-                    .id(id)
+                list_row(id, on, &t)
                     .relative()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
                     .h(px(38.))
                     .px(px(12.))
                     .rounded(px(radius::CONTROL))
-                    .cursor_pointer()
-                    .when(on, |d| {
-                        d.bg(t.layer_hover)
-                            .child(div().absolute().left(px(0.)).top(px(11.)).w(px(3.)).h(px(16.)).rounded(px(2.)).bg(t.accent))
-                    })
-                    .when(!on, |d| d.hover(move |s| s.bg(hover)))
+                    .when(on, |d| d.child(div().absolute().left(px(0.)).top(px(11.)).w(px(3.)).h(px(16.)).rounded(px(2.)).bg(t.accent)))
                     .child(icon(glyph, 16., if on { t.text } else { t.text2 }))
                     .child(
                         div()
-                            .text_size(px(13.5))
+                            .text_size(px(text::NAME.0))
                             .font_weight(if on { gpui::FontWeight::SEMIBOLD } else { gpui::FontWeight::NORMAL })
                             .text_color(if on { t.text } else { t.text2 })
                             .child(text),
@@ -1354,17 +1321,6 @@ fn megabytes(bytes: u64) -> String {
     if bytes.is_multiple_of(1 << 20) { (bytes >> 20).to_string() } else { format!("{:.1}", bytes as f64 / (1u64 << 20) as f64) }
 }
 
-fn byte_size(n: u64) -> String {
-    let n = n as f64;
-    if n >= (1u64 << 30) as f64 {
-        format!("{:.1} GB", n / (1u64 << 30) as f64)
-    } else if n >= (1u64 << 20) as f64 {
-        format!("{:.1} MB", n / (1u64 << 20) as f64)
-    } else {
-        format!("{} KB", (n / 1024.).ceil())
-    }
-}
-
 fn lock_note(reason: &'static str, t: &Theme) -> gpui::Div {
     div()
         .flex()
@@ -1374,36 +1330,9 @@ fn lock_note(reason: &'static str, t: &Theme) -> gpui::Div {
         .child(div().text_size(px(text::CAPTION.0)).line_height(px(text::CAPTION.1)).text_color(t.text3).child(reason))
 }
 
-pub fn role_chip(role: Role, t: &Theme) -> gpui::Div {
-    match role {
-        Role::Owner => chip(tr!("owner", "dono"), t.caution),
-        Role::Admin => chip(tr!("admin", "admin"), t.accent),
-        Role::Member => chip(tr!("member", "membro"), t.text2),
-    }
-}
-
 /// A button for something only the owner may do: there, but greyed out with a lock.
 fn locked_button(id: &'static str, text: SharedString, t: &Theme) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(8.))
-        .h(px(36.))
-        .pl(px(12.))
-        .pr(px(14.))
-        .rounded(px(radius::CONTROL))
-        .bg(t.control)
-        .border_1()
-        .border_color(t.stroke_strong)
-        .opacity(0.55)
-        .cursor(CursorStyle::OperationNotAllowed)
-        .text_size(px(text::BODY.0))
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(t.text2)
-        .child(icon("lock", 15., t.text2))
-        .child(text)
+    inert(icon_label_button(id, "lock", text, Kind::Standard, t)).text_color(t.text2).tab_stop(false)
 }
 
 fn small_icon_button(id: impl Into<gpui::ElementId>, glyph: &'static str, hint: &'static str, t: &Theme) -> gpui::Stateful<gpui::Div> {
@@ -1418,10 +1347,8 @@ fn step_button(
     enabled: bool,
     t: &Theme,
 ) -> gpui::Stateful<gpui::Div> {
-    if enabled {
-        return small_icon_button(id, glyph, hint, t);
-    }
-    div().id(id.into()).flex().flex_none().items_center().justify_center().size(px(32.)).opacity(0.3).child(icon(glyph, 17., t.text2))
+    let button = small_icon_button(id, glyph, hint, t);
+    if enabled { button } else { inert(button).tab_stop(false) }
 }
 
 fn channel_row(session: &Entity<Session>, c: &Channel, unlocked: bool, can_up: bool, can_down: bool, t: &Theme) -> AnyElement {
@@ -1474,28 +1401,9 @@ fn channel_row(session: &Entity<Session>, c: &Channel, unlocked: bool, can_up: b
 
 // What the buttons do. All of it goes through `Api`, and a refusal comes back as a toast.
 
-fn call<T: Send + 'static>(
-    session: &Entity<Session>,
-    cx: &mut App,
-    f: impl FnOnce(crate::core::api::Api) -> futures::future::BoxFuture<'static, crate::core::api::Result<T>> + Send + 'static,
-) {
-    session.update(cx, |s, cx| s.call(cx, f, |_, _, _| {}));
-}
-
 fn set_role(session: &Entity<Session>, id: UserId, role: Role) -> Action {
     let session = session.clone();
-    Rc::new(move |_, cx| {
-        session.update(cx, |s, cx| {
-            s.call(
-                cx,
-                move |api| Box::pin(async move { api.set_role(id, role).await }),
-                |s, user, cx| {
-                    s.users.insert(user.id, user);
-                    cx.notify();
-                },
-            )
-        })
-    })
+    Rc::new(move |_, cx| session.update(cx, |s, cx| s.call(cx, move |api| async move { api.set_role(id, role).await }, Session::set_user)))
 }
 
 fn transfer(session: &Entity<Session>, me: UserId, to: UserId, name: String) -> Action {
@@ -1518,11 +1426,9 @@ fn transfer(session: &Entity<Session>, me: UserId, to: UserId, name: String) -> 
                     s.call(
                         cx,
                         // In this order: the server refuses to leave itself without an owner.
-                        move |api| {
-                            Box::pin(async move {
-                                api.set_role(to, Role::Owner).await?;
-                                api.set_role(me, Role::Admin).await
-                            })
+                        move |api| async move {
+                            api.set_role(to, Role::Owner).await?;
+                            api.set_role(me, Role::Admin).await
                         },
                         move |_, _, cx| toast(trf!("{} is now the owner.", "{} agora é o dono.", done_name), cx),
                     )
@@ -1539,44 +1445,35 @@ fn disconnect(session: &Entity<Session>, user: UserId) -> Action {
 
 fn delete_account(session: &Entity<Session>, id: UserId, nick: String) -> Action {
     let session = session.clone();
-    Rc::new(move |window, cx| {
-        let (session, nick) = (session.clone(), nick.clone());
-        Ask::open(
-            trf!("Delete {}'s account?", "Apagar a conta de {}?", nick),
-            Some(trf!(
-                "Their messages go too, and there is no undo. Type {} to confirm.",
-                "As mensagens vão junto, e não dá para desfazer. Digite {} para confirmar.",
-                nick
-            )),
-            tr!("Delete account", "Apagar conta"),
-            true,
-            vec![Field::Text {
-                label: tr!("Username", "Nome de usuário"),
-                value: String::new(),
-                placeholder: "",
-                secret: false,
-                multiline: false,
-                max: 32,
-            }],
-            window,
-            cx,
-            move |v, _, cx| {
-                if v[0].trim().to_lowercase() != nick {
-                    return Some(trf!("Type {} to confirm.", "Digite {} para confirmar.", nick));
-                }
-                call(&session, cx, move |api| Box::pin(async move { api.delete_account(id).await }));
-                None
-            },
-        );
-    })
+    Rc::new(move |window, cx| confirm_delete_account(&session, id, nick.clone(), window, cx))
 }
 
-/// Every group in order, and every channel in drawing order with its group, as `arrange` wants.
-fn arrangement(s: &Session) -> (Vec<i64>, Vec<(ChannelId, Option<i64>)>) {
-    let mut groups: Vec<&Group> = s.groups.iter().collect();
-    groups.sort_by_key(|g| g.position);
-    let order = s.layout().into_iter().flat_map(|(g, cs)| cs.into_iter().map(move |c| (c.id, g.map(|g| g.id)))).collect();
-    (groups.into_iter().map(|g| g.id).collect(), order)
+/// Asks the owner to type someone's username before their account goes: from the admin's list of
+/// members and from the member list's menu alike.
+pub(super) fn confirm_delete_account(session: &Entity<Session>, id: UserId, nick: String, window: &mut Window, cx: &mut App) {
+    let session = session.clone();
+    Prompt::new(trf!("Delete {}'s account?", "Apagar a conta de {}?", nick), tr!("Delete account", "Apagar conta"))
+        .text(trf!(
+            "Their messages go too, and there is no undo. Type {} to confirm.",
+            "As mensagens vão junto, e não dá para desfazer. Digite {} para confirmar.",
+            nick
+        ))
+        .danger()
+        .field(Field::Text {
+            label: tr!("Username", "Nome de usuário"),
+            value: String::new(),
+            placeholder: "",
+            secret: false,
+            multiline: false,
+            max: 32,
+        })
+        .open(window, cx, move |a, _, cx| {
+            if a.text(0).trim().to_lowercase() != nick {
+                return Some(trf!("Type {} to confirm.", "Digite {} para confirmar.", nick));
+            }
+            fire(&session, cx, move |api| async move { api.delete_account(id).await });
+            None
+        });
 }
 
 fn group_is_empty(order: &[(ChannelId, Option<i64>)], group: Option<i64>) -> bool {
@@ -1594,7 +1491,7 @@ fn step_channel(session: &Entity<Session>, id: ChannelId, down: bool, cx: &mut A
     } else {
         order[i].1 = order[j].1;
     }
-    call(session, cx, move |api| Box::pin(async move { api.arrange(&groups, &order).await }));
+    fire(session, cx, move |api| async move { api.arrange(&groups, &order).await });
 }
 
 fn step_group(session: &Entity<Session>, id: i64, down: bool, cx: &mut App) {
@@ -1602,152 +1499,7 @@ fn step_group(session: &Entity<Session>, id: i64, down: bool, cx: &mut App) {
     let Some(i) = groups.iter().position(|g| *g == id) else { return };
     let Some(j) = (if down { i.checked_add(1) } else { i.checked_sub(1) }).filter(|j| *j < groups.len()) else { return };
     groups.swap(i, j);
-    call(session, cx, move |api| Box::pin(async move { api.arrange(&groups, &order).await }));
-}
-
-fn new_channel(session: &Entity<Session>, window: &mut Window, cx: &mut App) {
-    let session = session.clone();
-    Ask::open(
-        tr!("New channel", "Novo canal"),
-        None,
-        tr!("Create", "Criar"),
-        false,
-        vec![
-            Field::Text {
-                label: tr!("Name", "Nome"),
-                value: String::new(),
-                placeholder: "geral",
-                secret: false,
-                multiline: false,
-                max: 32,
-            },
-            Field::Choice {
-                label: tr!("Kind", "Tipo"),
-                options: vec![("text".into(), tr!("Text", "Texto").into()), ("voice".into(), tr!("Voice", "Voz").into())],
-                picked: 0,
-            },
-            Field::Text {
-                label: tr!("Password (optional)", "Senha (opcional)"),
-                value: String::new(),
-                placeholder: tr!("Leave empty for an open channel", "Deixe vazio para um canal aberto"),
-                secret: true,
-                multiline: false,
-                max: 64,
-            },
-        ],
-        window,
-        cx,
-        move |v, _, cx| {
-            let name = v[0].trim().to_string();
-            if name.is_empty() {
-                return Some(tr!("Give it a name.", "Dê um nome a ele.").into());
-            }
-            let kind = if v[1] == "voice" { ChannelKind::Voice } else { ChannelKind::Text };
-            let password = (!v[2].is_empty()).then(|| v[2].clone());
-            call(&session, cx, move |api| Box::pin(async move { api.create_channel(kind, &name, password.as_deref()).await }));
-            None
-        },
-    );
-}
-
-fn new_group(session: &Entity<Session>, window: &mut Window, cx: &mut App) {
-    let session = session.clone();
-    Ask::open(
-        tr!("New group", "Novo grupo"),
-        Some(tr!("A folder for channels in the sidebar.", "Uma pasta para canais na barra lateral.").into()),
-        tr!("Create", "Criar"),
-        false,
-        vec![Field::Text { label: tr!("Name", "Nome"), value: String::new(), placeholder: "", secret: false, multiline: false, max: 32 }],
-        window,
-        cx,
-        move |v, _, cx| {
-            let name = v[0].trim().to_string();
-            call(&session, cx, move |api| Box::pin(async move { api.create_group(&name).await }));
-            None
-        },
-    );
-}
-
-fn edit_channel(session: &Entity<Session>, id: ChannelId, name: String, kind: ChannelKind, window: &mut Window, cx: &mut App) {
-    let session = session.clone();
-    Ask::open(
-        tr!("Edit channel", "Editar canal"),
-        Some(if kind == ChannelKind::Voice { tr!("Voice channel", "Canal de voz") } else { tr!("Text channel", "Canal de texto") }.into()),
-        tr!("Save", "Salvar"),
-        false,
-        vec![
-            Field::Text { label: tr!("Name", "Nome"), value: name, placeholder: "", secret: false, multiline: false, max: 32 },
-            Field::Text {
-                label: tr!("New password", "Nova senha"),
-                value: String::new(),
-                placeholder: tr!("Empty keeps it as it is", "Vazio mantém como está"),
-                secret: true,
-                multiline: false,
-                max: 64,
-            },
-            Field::Choice {
-                label: tr!("Password", "Senha"),
-                options: vec![
-                    ("keep".into(), tr!("Keep or set", "Manter ou definir").into()),
-                    ("remove".into(), tr!("Remove it", "Remover").into()),
-                ],
-                picked: 0,
-            },
-        ],
-        window,
-        cx,
-        move |v, _, cx| {
-            let name = v[0].trim().to_string();
-            if name.is_empty() {
-                return Some(tr!("Give it a name.", "Dê um nome a ele.").into());
-            }
-            let password = if v[2] == "remove" { Some(String::new()) } else { (!v[1].is_empty()).then(|| v[1].clone()) };
-            call(&session, cx, move |api| Box::pin(async move { api.update_channel(id, &name, password.as_deref()).await }));
-            None
-        },
-    );
-}
-
-fn delete_channel(session: &Entity<Session>, id: ChannelId, name: String, window: &mut Window, cx: &mut App) {
-    let session = session.clone();
-    Ask::confirm_action(
-        trf!("Delete #{}?", "Apagar #{}?", name),
-        tr!("Its messages go with it. This can't be undone.", "As mensagens vão junto. Não dá para desfazer."),
-        tr!("Delete", "Apagar"),
-        window,
-        cx,
-        move |_, cx| call(&session, cx, move |api| Box::pin(async move { api.delete_channel(id).await })),
-    );
-}
-
-fn rename_group(session: &Entity<Session>, id: i64, name: String, window: &mut Window, cx: &mut App) {
-    let session = session.clone();
-    Ask::open(
-        tr!("Rename group", "Renomear grupo"),
-        None,
-        tr!("Save", "Salvar"),
-        false,
-        vec![Field::Text { label: tr!("Name", "Nome"), value: name, placeholder: "", secret: false, multiline: false, max: 32 }],
-        window,
-        cx,
-        move |v, _, cx| {
-            let name = v[0].trim().to_string();
-            call(&session, cx, move |api| Box::pin(async move { api.rename_group(id, &name).await }));
-            None
-        },
-    );
-}
-
-fn delete_group(session: &Entity<Session>, id: i64, name: String, window: &mut Window, cx: &mut App) {
-    let session = session.clone();
-    Ask::confirm_action(
-        trf!("Delete the group {}?", "Apagar o grupo {}?", name),
-        tr!("Its channels stay, outside any group.", "Os canais dele continuam, fora de qualquer grupo."),
-        tr!("Delete", "Apagar"),
-        window,
-        cx,
-        move |_, cx| call(&session, cx, move |api| Box::pin(async move { api.delete_group(id).await })),
-    );
+    fire(session, cx, move |api| async move { api.arrange(&groups, &order).await });
 }
 
 /// The clip order with the one at `i` moved by `delta`, clamped to the ends.
@@ -1760,30 +1512,26 @@ fn moved(order: &[i64], i: usize, delta: isize) -> Vec<i64> {
 }
 
 pub(super) fn reorder_clips(session: &Entity<Session>, order: Vec<i64>, cx: &mut App) {
-    call(session, cx, move |api| Box::pin(async move { api.reorder_clips(&order).await }));
+    fire(session, cx, move |api| async move { api.reorder_clips(&order).await });
 }
 
 pub(super) fn rename_clip(session: &Entity<Session>, clip: &Clip, window: &mut Window, cx: &mut App) {
     let (session, id) = (session.clone(), clip.id);
-    Ask::open(
-        tr!("Rename the sound", "Renomear o som"),
-        None,
-        tr!("Save", "Salvar"),
-        false,
-        vec![
-            Field::Text { label: tr!("Name", "Nome"), value: clip.name.clone(), placeholder: "", secret: false, multiline: false, max: 32 },
-            Field::Optional { label: tr!("Emoji", "Emoji"), value: clip.emoji.clone().unwrap_or_default(), placeholder: "🔊", max: 4 },
-        ],
-        window,
-        cx,
-        move |v, _, cx| {
-            let (name, emoji) = (v[0].trim().to_string(), v[1].trim().to_string());
-            call(&session, cx, move |api| {
-                Box::pin(async move { api.rename_clip(id, &name, (!emoji.is_empty()).then_some(emoji.as_str())).await })
-            });
+    Prompt::new(tr!("Rename the sound", "Renomear o som"), tr!("Save", "Salvar"))
+        .field(Field::Text {
+            label: tr!("Name", "Nome"),
+            value: clip.name.clone(),
+            placeholder: "",
+            secret: false,
+            multiline: false,
+            max: 32,
+        })
+        .field(Field::Optional { label: tr!("Emoji", "Emoji"), value: clip.emoji.clone().unwrap_or_default(), placeholder: "🔊", max: 4 })
+        .open(window, cx, move |a, _, cx| {
+            let (name, emoji) = (a.text(0).trim().to_string(), a.text(1).trim().to_string());
+            fire(&session, cx, move |api| async move { api.rename_clip(id, &name, (!emoji.is_empty()).then_some(emoji.as_str())).await });
             None
-        },
-    );
+        });
 }
 
 fn delete_clip(session: &Entity<Session>, clip: &Clip, window: &mut Window, cx: &mut App) {
@@ -1794,7 +1542,7 @@ fn delete_clip(session: &Entity<Session>, clip: &Clip, window: &mut Window, cx: 
         tr!("Delete", "Apagar"),
         window,
         cx,
-        move |_, cx| call(&session, cx, move |api| Box::pin(async move { api.delete_clip(id).await })),
+        move |_, cx| fire(&session, cx, move |api| async move { api.delete_clip(id).await }),
     );
 }
 

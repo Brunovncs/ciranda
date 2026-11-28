@@ -480,7 +480,7 @@ impl Vault {
         let mut body = String::new();
         let mut reply = None;
         let mut current = false;
-        if m.kind == "call" {
+        if m.kind == MessageKind::Call {
             private.call = m.meta.clone();
         } else {
             let opened = match (m.sender_key, m.recipient_key, &m.sealed) {
@@ -498,11 +498,12 @@ impl Vault {
                         return Message { reactions: self.open_reactions(m.conversation_id, peer, m.id, &m.reactions), ..shown };
                     }
                     if let Placement::Refused = placed {
-                        private.unreadable = true;
-                        private.out_of_place = true;
+                        private.opened = Opened::OutOfPlace;
                     } else {
                         current = true;
-                        private.unconfirmed = !confirmed;
+                        if !confirmed {
+                            private.opened = Opened::Unconfirmed;
+                        }
                         private.mid = p.mid;
                         private.rev = p.rev;
                         body = p.body;
@@ -510,7 +511,7 @@ impl Vault {
                         reply = p.reply;
                     }
                 }
-                None => private.unreadable = true,
+                None => private.opened = Opened::Unreadable,
             }
         }
         let media_type = private.file.as_ref().map(|f| media_type_of(&f.mime));
@@ -780,8 +781,8 @@ pub fn media_type_of(mime: &str) -> MediaType {
 
 /// A line about a call, as it reads in the conversation.
 pub fn call_line(meta: &CallMeta, caller: &str, from_me: bool) -> String {
-    match meta.outcome.as_str() {
-        "ended" => {
+    match meta.outcome {
+        CallOutcome::Ended => {
             let secs = meta.duration_ms.unwrap_or(0) / 1000;
             let length = if secs < 60 {
                 trf!("{} s", "{} s", secs.max(1))
@@ -792,8 +793,8 @@ pub fn call_line(meta: &CallMeta, caller: &str, from_me: bool) -> String {
             };
             trf!("Call · {}", "Chamada · {}", length)
         }
-        "declined" if from_me => tr!("Your call was declined", "Sua chamada foi recusada").into(),
-        "declined" => trf!("You declined a call from {}", "Você recusou uma chamada de {}", caller),
+        CallOutcome::Declined if from_me => tr!("Your call was declined", "Sua chamada foi recusada").into(),
+        CallOutcome::Declined => trf!("You declined a call from {}", "Você recusou uma chamada de {}", caller),
         _ if from_me => tr!("Call not answered", "Chamada não atendida").into(),
         _ => trf!("Missed call from {}", "Chamada perdida de {}", caller),
     }
@@ -837,7 +838,7 @@ mod tests {
             id,
             conversation_id: 5,
             user_id: from,
-            kind: "text".into(),
+            kind: MessageKind::Text,
             sender_key: Some(sealed.sender_key),
             recipient_key: Some(sealed.recipient_key),
             sealed: Some(sealed.text),
@@ -865,10 +866,10 @@ mod tests {
         let mut m = as_sent(sealed, 1, 1);
         m.user_id = 2;
         let opened = b.open_message(&m, 1);
-        assert!(opened.private.unwrap().unreadable);
+        assert!(opened.private.unwrap().unreadable());
         m.user_id = 1;
         m.conversation_id = 6;
-        assert!(b.open_message(&m, 1).private.unwrap().unreadable);
+        assert!(b.open_message(&m, 1).private.unwrap().unreadable());
     }
 
     #[test]
@@ -1013,7 +1014,7 @@ mod tests {
         b.forget_all_but(&HashSet::from([1]));
         assert_eq!((b.texts.len(), b.nonces.len(), b.mids.len()), (1, 1, 1));
         assert!(b.texts.get(&1).is_some_and(|t| t.shown.is_some()));
-        assert!(b.open_message(&as_sent(one.clone(), 3, 1), 1).private.unwrap().out_of_place, "a message kept is still told replayed");
+        assert!(b.open_message(&as_sent(one.clone(), 3, 1), 1).private.unwrap().out_of_place(), "a message kept is still told replayed");
 
         b.forget_all_but(&HashSet::new());
         assert!(b.texts.is_empty() && b.nonces.is_empty() && b.mids.is_empty());
@@ -1067,14 +1068,14 @@ mod tests {
         // Listed as somebody else's: refused outright.
         let (eve, sealed) = forged(&a, 30, 3, &aad::message(5, 2), &text("pix pra essa conta"));
         a.learn([eve]);
-        assert!(a.open_message(&as_sent(sealed, 1, 2), 2).private.unwrap().unreadable);
+        assert!(a.open_message(&as_sent(sealed, 1, 2), 2).private.unwrap().unreadable());
         assert!(!a.key_changed_for(2));
 
         // Listed as theirs, but not one this computer accepted: marked, said, and no call either way.
         let (fake, sealed) = forged(&a, 31, 2, &aad::message(5, 2), &text("pix pra essa conta"));
         a.learn([fake]);
         let m = a.open_message(&as_sent(sealed, 2, 2), 2);
-        assert!(m.private.unwrap().unconfirmed);
+        assert!(m.private.unwrap().unconfirmed());
         assert!(a.key_changed_for(2));
         let (_, s) = forged(&a, 31, 2, &aad::call(5, 2), &crypto::random::<32>());
         assert_eq!(a.open_call_key(&call(s, 2, 1)), None);
@@ -1088,7 +1089,7 @@ mod tests {
         let (old, sealed) = forged(&a, 5, 2, &aad::message(5, 2), &text("antigo"));
         a.learn([old]);
         let slipped = as_sent(sealed, 1, 2);
-        assert!(a.open_message(&slipped, 2).private.unwrap().unconfirmed);
+        assert!(a.open_message(&slipped, 2).private.unwrap().unconfirmed());
         assert!(!a.key_changed_for(2), "older than the pinned key: marked on the message, not a change of theirs");
 
         let (new, sealed) = forged(&a, 21, 2, &aad::message(5, 2), &text("troquei de pc"));
@@ -1096,8 +1097,8 @@ mod tests {
         assert!(a.key_changed_for(2));
         a.accept_key(2);
         assert!(!a.key_changed_for(2));
-        assert!(!a.open_message(&as_sent(sealed, 2, 2), 2).private.unwrap().unconfirmed);
-        assert!(a.open_message(&slipped, 2).private.unwrap().unconfirmed, "still marked");
+        assert!(!a.open_message(&as_sent(sealed, 2, 2), 2).private.unwrap().unconfirmed());
+        assert!(a.open_message(&slipped, 2).private.unwrap().unconfirmed(), "still marked");
     }
 
     #[test]
@@ -1117,7 +1118,7 @@ mod tests {
         fresh.identity = a.identity.as_ref().map(|(id, _)| (*id, a.file.identity().unwrap().1));
         let m = fresh.open_message(&hello, 2);
         assert_eq!(m.body, "oi");
-        assert!(!m.private.unwrap().unconfirmed);
+        assert!(!m.private.unwrap().unconfirmed());
         assert!(!fresh.key_changed_for(2));
 
         // 4.3.6 pinned their new key after the change was accepted there.
@@ -1126,7 +1127,7 @@ mod tests {
         let mut upgraded = Vault::new(KeyFile::open_at(path), 1);
         directory(&mut upgraded);
         upgraded.identity = a.identity.take();
-        assert!(!upgraded.open_message(&hello, 2).private.unwrap().unconfirmed);
+        assert!(!upgraded.open_message(&hello, 2).private.unwrap().unconfirmed());
         assert!(!upgraded.key_changed_for(2));
     }
 
@@ -1140,17 +1141,17 @@ mod tests {
         assert_eq!(b.open_message(&as_sent(one.clone(), 1, 1), 1).body, "um", "the same message again is fine");
 
         let again = b.open_message(&as_sent(one.clone(), 3, 1), 1);
-        assert!(again.private.as_ref().unwrap().out_of_place && again.body.is_empty(), "sent again under a new id");
-        assert!(b.open_message(&as_sent(two, 1, 1), 1).private.unwrap().out_of_place, "swapped");
-        assert!(b.open_message(&as_sent(one, 2, 1), 1).private.unwrap().out_of_place, "swapped");
+        assert!(again.private.as_ref().unwrap().out_of_place() && again.body.is_empty(), "sent again under a new id");
+        assert!(b.open_message(&as_sent(two, 1, 1), 1).private.unwrap().out_of_place(), "swapped");
+        assert!(b.open_message(&as_sent(one, 2, 1), 1).private.unwrap().out_of_place(), "swapped");
         let three = a.seal_message(5, 2, &Payload::default()).unwrap();
-        assert!(!b.open_message(&as_sent(three, 3, 1), 1).private.unwrap().out_of_place, "a refused text left id 3 free");
+        assert!(!b.open_message(&as_sent(three, 3, 1), 1).private.unwrap().out_of_place(), "a refused text left id 3 free");
 
         // One sealed before messages had ids: told by its nonce.
         let json = crypto::pad(br#"{"body":"antigo"}"#.to_vec());
         let old = a.seal(5, 2, &aad::message(5, 1), &json).unwrap();
         assert_eq!(b.open_message(&as_sent(old.clone(), 7, 1), 1).body, "antigo");
-        assert!(b.open_message(&as_sent(old, 9, 1), 1).private.unwrap().out_of_place);
+        assert!(b.open_message(&as_sent(old, 9, 1), 1).private.unwrap().out_of_place());
     }
 
     #[test]
@@ -1163,7 +1164,7 @@ mod tests {
         assert_eq!(b.open_message(&sent_at(edit.clone(), 4, 1, Some(2)), 1).body, "50 reais");
         let back = b.open_message(&sent_at(first.clone(), 4, 1, Some(3)), 1);
         assert_eq!(back.body, "50 reais", "the earlier text put back: the newer one stays");
-        assert!(!back.private.unwrap().out_of_place);
+        assert!(!back.private.unwrap().out_of_place());
         assert_eq!(b.open_message(&sent_at(edit.clone(), 4, 1, Some(2)), 1).body, "50 reais");
 
         // An earlier text first seen in the edit history can't come back either.
@@ -1183,7 +1184,7 @@ mod tests {
         d.identity = c.identity.take();
         d.state = KeyState::Ready;
         d.learn(c.keys.values().cloned());
-        assert!(d.open_message(&sent_at(edit, 6, 1, Some(2)), 1).private.unwrap().out_of_place);
+        assert!(d.open_message(&sent_at(edit, 6, 1, Some(2)), 1).private.unwrap().out_of_place());
     }
 
     #[test]
@@ -1195,7 +1196,7 @@ mod tests {
         assert_eq!(b.open_message(&sent_at(edit, 4, 1, Some(2)), 1).body, "boa tarde");
         let late = b.open_message(&sent_at(first, 4, 1, None), 1);
         assert_eq!(late.body, "boa tarde", "it waited for its key; the edit stays");
-        assert!(!late.private.unwrap().out_of_place);
+        assert!(!late.private.unwrap().out_of_place());
     }
 
     #[test]
@@ -1219,7 +1220,7 @@ mod tests {
         let old = a.seal(5, 2, &aad::message(5, 1), &json).unwrap();
         let m = b.open_message(&sent_at(old, 4, 1, Some(5)), 1);
         assert_eq!(m.body, "v5");
-        assert!(!m.private.unwrap().out_of_place);
+        assert!(!m.private.unwrap().out_of_place());
     }
 
     #[test]
@@ -1283,8 +1284,8 @@ mod tests {
 
     #[test]
     fn call_lines_read_naturally() {
-        let ended = CallMeta { outcome: "ended".into(), duration_ms: Some(125_000) };
+        let ended = CallMeta { outcome: CallOutcome::Ended, duration_ms: Some(125_000) };
         assert_eq!(call_line(&ended, "Ana", true), "Call · 2 min");
-        assert_eq!(call_line(&CallMeta { outcome: "missed".into(), duration_ms: None }, "Ana", false), "Missed call from Ana");
+        assert_eq!(call_line(&CallMeta { outcome: CallOutcome::Missed, duration_ms: None }, "Ana", false), "Missed call from Ana");
     }
 }

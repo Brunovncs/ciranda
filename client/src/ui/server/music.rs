@@ -11,7 +11,7 @@ use crate::media::music::MusicPlayer;
 use crate::prefs::{prefs, set_prefs};
 use crate::session::{Picture, Session};
 use crate::text_field::{TextField, TextFieldEvent};
-use crate::theme::{Theme, current, px, radius};
+use crate::theme::{Theme, current, px, radius, text};
 use crate::ui::overlay::Dismiss;
 use crate::widgets::*;
 use gpui::prelude::FluentBuilder;
@@ -44,7 +44,7 @@ fn untitled(title: &str) -> SharedString {
 
 /// A track's picture, or a note where there is none.
 fn cover(session: &Entity<Session>, hash: Option<&str>, w: f32, h: f32, t: &Theme, cx: &mut App) -> AnyElement {
-    let picture = hash.map(|h| session.update(cx, |s, cx| s.picture(h, cx)));
+    let picture = hash.map(|h| session.read(cx).picture(h));
     let frame = div().flex_none().w(px(w)).h(px(h)).rounded(px(radius::INNER)).overflow_hidden().bg(t.well);
     match picture {
         Some(Picture::Ready(image)) => frame.child(img(image).w(px(w)).h(px(h)).object_fit(gpui::ObjectFit::Cover)).into_any_element(),
@@ -88,7 +88,6 @@ fn now(session: &Entity<Session>, player: &Entity<MusicPlayer>, channel: Channel
 fn seek_bar(id: &'static str, fraction: f32, height: f32, t: &Theme, on_seek: Option<impl Fn(f32, &mut App) + 'static>) -> AnyElement {
     let bounds: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
     let seen = bounds.clone();
-    let accent = t.accent;
     let mut bar = div()
         .id(id)
         .relative()
@@ -97,9 +96,7 @@ fn seek_bar(id: &'static str, fraction: f32, height: f32, t: &Theme, on_seek: Op
         .flex()
         .items_center()
         .child(canvas(move |b, _, _| seen.set(b), |_, _, _, _| {}).absolute().inset_0())
-        .child(div().relative().w_full().h(px(height)).rounded(px(height / 2.)).bg(t.well).child(
-            div().absolute().left_0().top_0().h_full().rounded(px(height / 2.)).bg(accent).w(gpui::relative(fraction.clamp(0., 1.))),
-        ));
+        .child(progress_bar(fraction, height, t.accent, t).w_full());
     if let Some(on_seek) = on_seek {
         bar = bar.cursor_pointer().on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, _, cx| {
             cx.stop_propagation();
@@ -114,17 +111,13 @@ fn seek_bar(id: &'static str, fraction: f32, height: f32, t: &Theme, on_seek: Op
 }
 
 fn small_button(id: impl Into<gpui::ElementId>, glyph: &'static str, color: Hsla, t: &Theme) -> gpui::Stateful<gpui::Div> {
-    let hover = t.control_hover;
-    div()
-        .id(id.into())
+    pressable(id, Some(t.control_hover), t)
         .flex()
         .flex_none()
         .items_center()
         .justify_center()
         .size(px(26.))
         .rounded(px(6.))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover))
         .active(|s| s.opacity(0.75))
         .child(icon(glyph, 14., color))
 }
@@ -169,6 +162,10 @@ impl Render for MusicStrip {
         };
         let (s1, s2) = (session.clone(), session.clone());
         let player = self.player.clone();
+        let open_panel = move |at: gpui::Point<Pixels>, window: &mut Window, cx: &mut App| {
+            open(session.clone(), player.clone(), channel, at, window, cx)
+        };
+        let on_key = open_panel.clone();
         let _ = window;
         div()
             .flex()
@@ -181,19 +178,24 @@ impl Render for MusicStrip {
                     .gap(px(8.))
                     .child(cover(&self.session, track.thumb_hash.as_deref(), 32., 32., &t, cx))
                     .child(
-                        div()
-                            .id("music-strip-track")
+                        pressable("music-strip-track", None, &t)
                             .flex()
                             .flex_col()
                             .flex_1()
                             .min_w(px(0.))
-                            .cursor_pointer()
-                            .child(div().truncate().text_size(px(12.)).text_color(t.text).child(untitled(&track.title)))
-                            .child(div().truncate().text_size(px(11.)).text_color(t.text3).child(subtitle))
+                            .rounded(px(radius::INNER))
+                            .child(div().truncate().text_size(px(text::CAPTION.0)).text_color(t.text).child(untitled(&track.title)))
+                            .child(div().truncate().text_size(px(text::LABEL.0)).text_color(t.text3).child(subtitle))
                             .tooltip(tip(tr!("Open Cirandinha", "Abrir a Cirandinha"), &t))
                             .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
-                                open(session.clone(), player.clone(), channel, e.position, window, cx);
+                                open_panel(e.position, window, cx);
+                            })
+                            // From the keyboard, above the track.
+                            .on_click(move |e, window, cx| {
+                                if e.is_keyboard() {
+                                    on_key(e.position(), window, cx);
+                                }
                             }),
                     )
                     .child(
@@ -343,8 +345,8 @@ impl MusicPanel {
                             .flex_col()
                             .flex_1()
                             .min_w(px(0.))
-                            .child(div().truncate().text_size(px(12.)).text_color(t.text).child(untitled(&item.title)))
-                            .child(div().truncate().text_size(px(11.)).text_color(t.text3).child(item.artist.clone())),
+                            .child(div().truncate().text_size(px(text::CAPTION.0)).text_color(t.text).child(untitled(&item.title)))
+                            .child(div().truncate().text_size(px(text::LABEL.0)).text_color(t.text3).child(item.artist.clone())),
                     )
                     .when_some(item.duration_ms, |d, ms| d.child(mono(clock(ms as f64), t.text3)))
                     .map(|d| {
@@ -450,12 +452,12 @@ impl MusicPanel {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(13.))
+                                    .text_size(px(text::CONTROL.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(t.text)
                                     .child(untitled(&tr.title)),
                             )
-                            .child(div().truncate().text_size(px(11.)).text_color(t.text3).child(line)),
+                            .child(div().truncate().text_size(px(text::LABEL.0)).text_color(t.text3).child(line)),
                     )
                     .into_any_element()
             }
@@ -496,8 +498,7 @@ impl MusicPanel {
                             .on_click(c("prev", json!({}))),
                     )
                     .child(
-                        div()
-                            .id("music-play")
+                        pressable("music-play", None, t)
                             .flex()
                             .flex_none()
                             .items_center()
@@ -505,7 +506,11 @@ impl MusicPanel {
                             .size(px(40.))
                             .rounded_full()
                             .bg(t.accent)
-                            .cursor_pointer()
+                            // It keeps its fill under the keyboard, and wears a ring.
+                            .focus_visible({
+                                let ring = t.text;
+                                move |s| s.shadow(focus_ring(ring))
+                            })
                             .active(|s| s.opacity(0.8))
                             .child(icon(if playing { "pause" } else { "play" }, 18., t.on_accent))
                             .tooltip(tip(if playing { tr!("Pause", "Pausar") } else { tr!("Play", "Tocar") }, t))
@@ -532,7 +537,7 @@ impl MusicPanel {
                             },
                             t,
                         ))
-                        .on_click(c("repeat", json!({ "mode": repeat.next().wire() }))),
+                        .on_click(c("repeat", json!({ "mode": repeat.next() }))),
                     ),
             )
             .into_any_element()
@@ -548,7 +553,6 @@ impl MusicPanel {
             let is_current = current.as_deref() == Some(track.id.as_str());
             let failed = track.error.is_some();
             let id = track.id.clone();
-            let hover = t.layer_hover;
             let group: SharedString = format!("music-row-{i}").into();
             let s = session.clone();
             let act = move |action: &'static str, args: serde_json::Value| {
@@ -560,18 +564,12 @@ impl MusicPanel {
             };
             let play = act("play", json!({ "id": id }));
             list = list.child(
-                div()
-                    .id(("music-row", i))
+                list_row(("music-row", i), is_current, t)
                     .group(group.clone())
-                    .flex()
-                    .items_center()
                     .gap(px(8.))
                     .px(px(6.))
                     .py(px(4.))
-                    .rounded(px(radius::INNER))
-                    .cursor_pointer()
                     .when(is_current, |d| d.bg(t.accent_soft))
-                    .when(!is_current, |d| d.hover(move |s| s.bg(hover)))
                     .on_click(play)
                     .child(div().w(px(18.)).flex_none().flex().justify_center().map(|d| {
                         if is_current { d.child(icon("music", 13., t.accent)) } else { d.child(mono(format!("{}", i + 1), t.text3)) }
@@ -585,7 +583,7 @@ impl MusicPanel {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(12.))
+                                    .text_size(px(text::CAPTION.0))
                                     .text_color(if failed {
                                         t.text3
                                     } else if is_current {
@@ -596,12 +594,14 @@ impl MusicPanel {
                                     .when(failed, |d| d.line_through())
                                     .child(untitled(&track.title)),
                             )
-                            .child(div().truncate().text_size(px(11.)).text_color(t.text3).child(match (&track.error, &track.added_by) {
-                                (Some(_), _) => tr!("could not be played", "não foi possível tocar").to_string(),
-                                (None, Some(by)) if !track.artist.is_empty() => format!("{} · {by}", track.artist),
-                                (None, Some(by)) => by.clone(),
-                                (None, None) => track.artist.clone(),
-                            })),
+                            .child(div().truncate().text_size(px(text::LABEL.0)).text_color(t.text3).child(
+                                match (&track.error, &track.added_by) {
+                                    (Some(_), _) => tr!("could not be played", "não foi possível tocar").to_string(),
+                                    (None, Some(by)) if !track.artist.is_empty() => format!("{} · {by}", track.artist),
+                                    (None, Some(by)) => by.clone(),
+                                    (None, None) => track.artist.clone(),
+                                },
+                            )),
                     )
                     .child(
                         div()
@@ -697,7 +697,7 @@ impl Render for MusicPanel {
         let height = (f32::from(window.viewport_size().height) / crate::theme::scale() - 120.).clamp(320., PANEL_HEIGHT);
         let n = now(&self.session, &self.player, self.channel, cx);
         let p = prefs(cx);
-        let (volume, muted) = (p.music_volume as f32 / 100., p.music_muted);
+        let (volume, muted) = (crate::media::audio::gain_from_percent(p.music_volume), p.music_muted);
         let found = self.found.take();
         let results = found.as_ref().map(|f| self.render_results(f, &t, cx));
         self.found = found;
@@ -705,18 +705,13 @@ impl Render for MusicPanel {
         let now_el = self.render_now(n.as_ref().unwrap_or(&empty), &t, cx);
         let queue = n.as_ref().filter(|n| !n.state.queue.is_empty()).map(|n| self.render_queue(n, &t));
         let busy = self.busy;
-        div()
+        popover(&t)
             .w(px(440.))
             .h(px(height))
             .flex()
             .flex_col()
             .gap(px(12.))
             .p(px(14.))
-            .rounded(px(radius::CONTROL + 2.))
-            .bg(t.popover)
-            .border_1()
-            .border_color(t.stroke_strong)
-            .shadow_lg()
             .occlude()
             .child(
                 div()
@@ -801,10 +796,10 @@ pub fn owner_card(session: &Entity<Session>, info: Option<&ServerInfo>, owner: b
         .child(div().flex_1().child(body(tr!("Cirandinha: music in voice channels", "Cirandinha: música nos canais de voz"), t.text)))
         .child(switch(on, t).when(!owner || (!available && !on), |d| d.opacity(0.5)));
     if owner && (available || on) {
-        let session = session.clone();
-        row = row.cursor_pointer().on_click(move |_, _, cx| {
+        let (session, fill) = (session.clone(), t.accent_soft);
+        row = keyboardable(row, move |s| s.bg(fill)).rounded(px(radius::INNER)).cursor_pointer().on_click(move |_, _, cx| {
             session.update(cx, |s, cx| {
-                s.call(cx, move |api| Box::pin(async move { api.set_music_enabled(!on).await }), |s, info, cx| s.set_server_info(info, cx))
+                s.call(cx, move |api| async move { api.set_music_enabled(!on).await }, |s, info, cx| s.set_server_info(info, cx))
             })
         });
     }

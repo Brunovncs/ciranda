@@ -10,10 +10,12 @@
 //! a change to what is drawn: it is on viewers' screens with the next frame, nothing renegotiated.
 
 use super::camera::{self, Capture, Tap};
+use super::pace::{FrameClock, PreviewTick};
 use super::screen::{self, EncoderFrame, ScreenChoice, ScreenSource, SourceKind};
 use super::video::{self, FrameSlot};
+use super::worker::Worker;
 use super::yuv;
-use crate::core::settings::{Background, CompositeLayer};
+use crate::core::settings::{Background, CompositeLayer, LayerKind};
 use libwebrtc::desktop_capturer::{CaptureError, DesktopFrame};
 use libwebrtc::native::yuv_helper;
 use libwebrtc::prelude::VideoBuffer;
@@ -505,12 +507,12 @@ pub fn saved(layout: &Layout) -> Vec<CompositeLayer> {
         .filter(|l| l.placed)
         .map(|l| {
             let (kind, id) = match &l.source {
-                Source::Screen(id) => ("screen", id.to_string()),
-                Source::Window(id) => ("window", id.to_string()),
-                Source::Camera(device) => ("camera", device.clone()),
+                Source::Screen(id) => (LayerKind::Screen, id.to_string()),
+                Source::Window(id) => (LayerKind::Window, id.to_string()),
+                Source::Camera(device) => (LayerKind::Camera, device.clone()),
             };
             CompositeLayer {
-                kind: kind.into(),
+                kind,
                 id,
                 title: l.name.clone(),
                 app: l.app.clone(),
@@ -544,12 +546,12 @@ pub fn find(
     windows: &[(ScreenSource, String)],
     cameras: &[camera::Device],
 ) -> Option<(Source, String, String)> {
-    match saved.kind.as_str() {
-        "screen" => {
+    match saved.kind {
+        LayerKind::Screen => {
             let s = screens.iter().find(|s| s.id.to_string() == saved.id).or_else(|| screens.iter().find(|s| s.title == saved.title))?;
             Some((Source::Screen(s.id), s.title.clone(), String::new()))
         }
-        "window" => {
+        LayerKind::Window => {
             let app = |a: &str| !saved.app.is_empty() && a.eq_ignore_ascii_case(&saved.app);
             let (s, a) = windows
                 .iter()
@@ -559,11 +561,10 @@ pub fn find(
                 .or_else(|| windows.iter().find(|(s, _)| s.title == saved.title))?;
             Some((Source::Window(s.id), s.title.clone(), a.clone()))
         }
-        "camera" => {
+        LayerKind::Camera => {
             let c = cameras.iter().find(|c| c.id == saved.id)?;
             Some((Source::Camera(c.id.clone()), c.name.clone(), String::new()))
         }
-        _ => None,
     }
 }
 
@@ -661,13 +662,12 @@ struct Feed {
     fresh: Mutex<Option<I420Buffer>>,
     /// A picture the canvas is done with, for the next one to be drawn into.
     spare: Mutex<Option<I420Buffer>>,
-    stop: AtomicBool,
     /// Closed, or unplugged.
     ended: AtomicBool,
 }
 
 /// Captures one screen or window for the canvas until told to stop or it ends.
-fn capture(kind: SourceKind, id: u64, layer: u64, comp: Arc<Composition>, feed: Arc<Feed>, fps: Arc<AtomicU32>) {
+fn capture(kind: SourceKind, id: u64, layer: u64, comp: Arc<Composition>, feed: Arc<Feed>, fps: Arc<AtomicU32>, stop: &AtomicBool) {
     let found = screen::capturer(kind).and_then(|c| {
         let target = screen::target(&c, id)?;
         Some((c, target))
@@ -688,8 +688,8 @@ fn capture(kind: SourceKind, id: u64, layer: u64, comp: Arc<Composition>, feed: 
         })
     });
     let mut checked = Instant::now();
-    while !feed.stop.load(Ordering::Relaxed) && !feed.ended.load(Ordering::Relaxed) {
-        let tick = Instant::now();
+    let mut clock = FrameClock::new(fps.load(Ordering::Relaxed));
+    while !stop.load(Ordering::Relaxed) && !feed.ended.load(Ordering::Relaxed) {
         c.capture_frame();
         // A closed window may only stop giving frames; the list says for sure. The portal's
         // placeholder is no window to look for: its stream ends with an error instead.
@@ -700,10 +700,8 @@ fn capture(kind: SourceKind, id: u64, layer: u64, comp: Arc<Composition>, feed: 
                 feed.ended.store(true, Ordering::Relaxed);
             }
         }
-        let frame = Duration::from_secs_f64(1. / fps.load(Ordering::Relaxed).max(1) as f64);
-        if let Some(rest) = frame.checked_sub(tick.elapsed()) {
-            std::thread::sleep(rest);
-        }
+        clock.set_fps(fps.load(Ordering::Relaxed));
+        clock.wait();
     }
 }
 
@@ -806,9 +804,9 @@ impl CameraFeed {
     }
 }
 
-/// What feeds one source's pictures to the canvas.
+/// What feeds one source's pictures to the canvas. Dropped, a screen's or window's capture stops.
 enum Feeding {
-    Desktop { feed: Arc<Feed>, current: Option<I420Buffer> },
+    Desktop { feed: Arc<Feed>, current: Option<I420Buffer>, _worker: Option<Worker> },
     Camera(Box<CameraFeed>),
 }
 
@@ -821,12 +819,13 @@ impl Feeding {
         };
         let feed = Arc::new(Feed::default());
         let (layer, cmp, f, rate) = (l.id, comp.clone(), feed.clone(), fps.clone());
-        let started = std::thread::Builder::new().name("ciranda-composite".into()).spawn(move || capture(kind, id, layer, cmp, f, rate));
-        if let Err(e) = started {
-            log::warn!("no thread for a composite source: {e}");
+        let worker = Worker::spawn("ciranda-composite", move |stop| capture(kind, id, layer, cmp, f, rate, stop));
+        if let Err(e) = &worker {
+            // Leaves the canvas as an ended source does.
+            log::error!("no thread for a composite source: {e}");
             feed.ended.store(true, Ordering::Relaxed);
         }
-        Feeding::Desktop { feed, current: None }
+        Feeding::Desktop { feed, current: None, _worker: worker.ok() }
     }
 
     fn ended(&self) -> bool {
@@ -839,7 +838,7 @@ impl Feeding {
     /// Takes in the source's newest picture; true if there was one.
     fn pull(&mut self, l: &Layer, comp: &Composition, canvas: (u32, u32)) -> bool {
         match self {
-            Feeding::Desktop { feed, current } => {
+            Feeding::Desktop { feed, current, .. } => {
                 let Some(fresh) = feed.fresh.lock().take() else { return false };
                 if let Some(old) = current.replace(fresh) {
                     *feed.spare.lock() = Some(old);
@@ -854,14 +853,6 @@ impl Feeding {
         match self {
             Feeding::Desktop { current, .. } => current.as_ref(),
             Feeding::Camera(c) => c.at.and(c.picture.as_ref()),
-        }
-    }
-}
-
-impl Drop for Feeding {
-    fn drop(&mut self) {
-        if let Feeding::Desktop { feed, .. } = self {
-            feed.stop.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -909,19 +900,22 @@ pub(super) fn run(
     let fps = Arc::new(AtomicU32::new(choice.fps));
     let mut feeds: HashMap<u64, Feeding> = HashMap::new();
     let (mut canvas, mut scratch) = (None::<I420Buffer>, None::<I420Buffer>);
+    // The version last drawn, and the layers as of the version they were copied at: copied again
+    // only when an edit changed them, not on every frame.
     let mut drawn = 0u64;
+    let (mut layers, mut copied) = (Vec::<Layer>::new(), 0u64);
     let mut frames = video::Scratch::default();
     let mut replay_scratch = Vec::new();
     let started = Instant::now();
-    let mut preview_at = Instant::now() - Duration::from_secs(1);
+    let mut previews = PreviewTick::new(Duration::ZERO);
+    let mut clock = FrameClock::new(choice.fps);
     while !stop.load(Ordering::Relaxed) {
-        let tick = Instant::now();
         while let Some(next) = switch() {
             if next.source.kind != SourceKind::Composite {
                 return Some(next);
             }
             if let Some(other) = next.composition.clone().filter(|c| !Arc::ptr_eq(c, &comp)) {
-                (comp, drawn) = (other, 0);
+                (comp, drawn, copied) = (other, 0, 0);
                 feeds.clear();
             }
             fps.store(next.fps, Ordering::Relaxed);
@@ -931,7 +925,12 @@ pub(super) fn run(
         if comp.layout().canvas != size {
             comp.edit(|l| l.canvas = size);
         }
-        let layers = comp.layout().layers.clone();
+        // Read before the copy: an edit landing in between is then copied again next time.
+        let version = comp.version();
+        if version != copied {
+            layers.clone_from(&comp.layout().layers);
+            copied = version;
+        }
         feeds.retain(|id, _| layers.iter().any(|l| l.id == *id));
         for l in &layers {
             feeds.entry(l.id).or_insert_with(|| Feeding::start(l, &comp, &fps));
@@ -953,7 +952,6 @@ pub(super) fn run(
             }
             continue;
         }
-        let version = comp.version();
         let mut dirty = version != drawn;
         drawn = version;
         for l in &layers {
@@ -989,16 +987,13 @@ pub(super) fn run(
         source.capture_frame(&vf);
         // Your own preview: a few frames a second, more and bigger while you arrange it.
         let editing = comp.editing.load(Ordering::Relaxed);
-        let every = Duration::from_millis(if editing { 50 } else { 200 });
-        if !video::window_hidden() && preview.watched() && preview_at.elapsed() >= every {
-            preview_at = Instant::now();
+        previews.set_every(Duration::from_millis(if editing { 50 } else { 200 }));
+        if previews.due(preview) {
             let (tw, th) = screen::preview_size(w, h, if editing { 1280 } else { 640 });
             preview.put(frames.i420(preview.id, tw, th, |y, u, v| yuv::scale_into(cv, y, u, v, tw, th)));
         }
-        let frame = Duration::from_secs_f64(1. / choice.fps.max(1) as f64);
-        if let Some(rest) = frame.checked_sub(tick.elapsed()) {
-            std::thread::sleep(rest);
-        }
+        clock.set_fps(choice.fps);
+        clock.wait();
     }
     None
 }
@@ -1200,7 +1195,7 @@ mod tests {
             let at = placement(layout.layer(id).unwrap().rect, Crop::default(), layout.layer(id).unwrap().size.unwrap(), (64, 32)).unwrap();
             // The bottom one was made at another size: it's scaled to fit.
             let (w, h) = if id == a { (8, 8) } else { (at.dst.2, at.dst.3) };
-            Feeding::Desktop { feed: Arc::new(Feed::default()), current: Some(filled(w, h, y, 128, 128)) }
+            Feeding::Desktop { feed: Arc::new(Feed::default()), current: Some(filled(w, h, y, 128, 128)), _worker: None }
         };
         let feeds = HashMap::from([(a, picture(a, 50)), (b, picture(b, 150))]);
         let mut canvas = I420Buffer::new(64, 32);
@@ -1327,11 +1322,11 @@ mod tests {
         let windows = vec![(screen(5, "Notes"), String::new())];
         assert_eq!(find(&saved[0], &[], &windows, &[]).map(|f| f.0), Some(Source::Window(5)));
         assert_eq!(find(&saved[0], &[], &[], &[]), None);
-        let cam = CompositeLayer { kind: "camera".into(), id: "Cam".into(), ..Default::default() };
+        let cam = CompositeLayer { kind: LayerKind::Camera, id: "Cam".into(), ..Default::default() };
         let cameras = [camera::Device { id: "Cam".into(), name: "Cam".into() }];
         assert_eq!(find(&cam, &[], &[], &cameras).map(|f| f.0), Some(Source::Camera("Cam".into())));
         let screens = [ScreenSource { id: 3, kind: SourceKind::Screen, title: "Screen 2".into(), size: None }];
-        let scr = CompositeLayer { kind: "screen".into(), id: "3".into(), ..Default::default() };
+        let scr = CompositeLayer { kind: LayerKind::Screen, id: "3".into(), ..Default::default() };
         assert_eq!(find(&scr, &screens, &[], &[]).map(|f| f.0), Some(Source::Screen(3)));
     }
 }

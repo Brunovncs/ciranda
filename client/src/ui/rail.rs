@@ -7,32 +7,89 @@
 use super::Root;
 use super::connect::{AddServer, Adding, ConnectEvent, Me};
 use super::overlay::{self, Ask, Dismiss, menu_card, menu_item, menu_rule};
+use super::overlay::{Menu, MenuEntry};
 use super::server::ServerView;
-use super::server::sidebar::{Menu, MenuEntry};
 use crate::core::api::Api;
 use crate::core::cache::Cache;
 use crate::core::settings::{Account, SavedServer, same_server};
 use crate::core::types::{ConversationId, Room, UserId};
 use crate::core::{self};
+use crate::picture::decode_picture;
 use crate::prefs::{prefs, set_prefs};
-use crate::session::{Session, decode_picture};
-use crate::theme::{FONT, GUTTER, Theme, current, px, radius};
+use crate::session::Session;
+use crate::theme::{FONT, GUTTER, Theme, current, px, radius, text};
 use crate::widgets::*;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnimationExt, App, AppContext, ClipboardItem, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, Render, RenderImage, SharedString, SpringAnimation, StatefulInteractiveElement, Styled,
-    WeakEntity, Window, div, img,
+    AnimationExt, App, AppContext, ClipboardItem, Context, Entity, EntityId, EventEmitter, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, RenderImage, SharedString, SpringAnimation,
+    StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div, img,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 const TILE: f32 = 40.;
 /// Server pictures and avatars are decoded at this, enough for the rail at the largest UI size.
 const ICON: (u32, u32) = (96, 96);
 
+/// The rail as a view of its own, which the root lays out cached: it is drawn again when what it
+/// shows changes, not with every frame of the window beside it (a colour theme's moving things, a
+/// caret blinking). What it shows is still the root's to draw (`render_rail`); this watches what
+/// that reads.
+pub(super) struct Rail {
+    root: WeakEntity<Root>,
+    /// The sessions and server views it was last drawn from, each drawing it again on a change.
+    watching: HashMap<EntityId, Subscription>,
+    _subs: Vec<Subscription>,
+}
+
+impl Rail {
+    pub(super) fn new(root: &Entity<Root>, cx: &mut Context<Rail>) -> Rail {
+        // The root says when its screen, menus or rail pictures change, and the settings' changes
+        // reach it first (`Root::new`).
+        let subs = vec![
+            cx.observe(root, |_, _, cx| cx.notify()),
+            cx.observe_global::<crate::elsewhere::Elsewhere>(|_, cx| cx.notify()),
+            cx.observe_global::<super::backstage::Backstage>(|_, cx| cx.notify()),
+        ];
+        Rail { root: root.downgrade(), watching: HashMap::new(), _subs: subs }
+    }
+
+    /// The box the root lays it out in: as wide as the rail and its margin, as tall as the window.
+    pub(super) fn frame() -> gpui::StyleRefinement {
+        gpui::StyleRefinement::default().w(px(TILE + 20. + GUTTER)).h_full().flex_none()
+    }
+
+    fn watch<W: 'static>(&mut self, e: &Entity<W>, seen: &mut HashSet<EntityId>, cx: &mut Context<Self>) {
+        seen.insert(e.entity_id());
+        self.watching.entry(e.entity_id()).or_insert_with(|| cx.observe(e, |_, _, cx| cx.notify()));
+    }
+}
+
+impl Render for Rail {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(root) = self.root.upgrade() else { return div() };
+        // Unread conversations from every session, and whether the server on screen shows them
+        // or holds the call.
+        let mut seen = HashSet::new();
+        for session in crate::elsewhere::sessions(cx) {
+            self.watch(&session, &mut seen, cx);
+        }
+        let on_screen = match &root.read(cx).screen {
+            super::Screen::Server(v) => Some(v.clone()),
+            super::Screen::Connect { .. } => None,
+        };
+        for view in [on_screen, super::backstage(cx)].into_iter().flatten() {
+            self.watch(&view, &mut seen, cx);
+        }
+        self.watching.retain(|id, _| seen.contains(id));
+        let t = current();
+        div().size_full().flex().child(root.update(cx, |root, cx| root.render_rail(&t, cx)))
+    }
+}
+
 impl Root {
-    pub(super) fn render_rail(&mut self, t: &Theme, cx: &mut Context<Root>) -> gpui::Div {
+    fn render_rail(&mut self, t: &Theme, cx: &mut Context<Root>) -> gpui::Div {
         let p = prefs(cx);
         let active = p.active_server();
         let account = p.account(&p.active_account).cloned();
@@ -140,7 +197,7 @@ impl Root {
             .into_iter()
             .take(MOST)
             .map(|(_, session, conversation, peer, n)| {
-                let picture = session.update(cx, |s, cx| s.avatar(peer, cx));
+                let picture = session.read(cx).avatar(peer);
                 let name = session.read(cx).display_name(Some(peer), None);
                 let here = session == home;
                 let view = view.clone();
@@ -166,11 +223,9 @@ impl Root {
         let picture = self.account_picture(a, cx);
         let tip_text = (SharedString::from(a.name().to_string()), SharedString::from(format!("@{}", a.username)));
         let theme = *t;
-        div()
-            .id("rail-account")
+        pressable("rail-account", None, t)
             .flex()
             .justify_center()
-            .cursor_pointer()
             .child(div().rounded_full().hover(|s| s.opacity(0.85)).child(avatar(a.name(), picture, 36., None)))
             .when(!self.overlay.has_menu(), |d| {
                 d.tooltip(move |_, cx| cx.new(|_| ServerTip { name: tip_text.0.clone(), host: tip_text.1.clone(), theme }).into())
@@ -372,16 +427,16 @@ impl Root {
                         .px(px(10.))
                         .pt(px(6.))
                         .pb(px(4.))
-                        .child(div().truncate().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(header.0.clone()))
+                        .child(div().truncate().text_size(px(text::NAME.0)).font_weight(FontWeight::SEMIBOLD).child(header.0.clone()))
                         .child(mono(header.1.clone(), t.text3))
                         .into_any_element()
                 }),
                 MenuEntry::rule(),
-                MenuEntry::item("paperclip", tr!("Copy address", "Copiar endereço"), false, move |_, cx| {
+                MenuEntry::item("paperclip", tr!("Copy address", "Copiar endereço"), move |_, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
                     overlay::toast(tr!("Address copied.", "Endereço copiado."), cx);
                 }),
-                MenuEntry::item("users", tr!("Copy invite link", "Copiar convite"), false, move |_, cx| {
+                MenuEntry::item("users", tr!("Copy invite link", "Copiar convite"), move |_, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(invite.clone()));
                     overlay::toast(
                         tr!(
@@ -391,7 +446,7 @@ impl Root {
                         cx,
                     );
                 }),
-                MenuEntry::item("log-out", tr!("Remove server", "Remover servidor"), true, move |window, cx| {
+                MenuEntry::danger("log-out", tr!("Remove server", "Remover servidor"), move |window, cx| {
                     let (root, url) = (root.clone(), leave.clone());
                     Ask::confirm_action(
                         trf!("Remove {}?", "Remover {}?", name),
@@ -478,8 +533,8 @@ fn sign_out(server: Option<SavedServer>, cx: &mut App) {
 /// them.
 pub(super) fn keep_session_news(session: &Entity<Session>, cx: &mut App) {
     let s = session.read(cx);
-    let (url, name, icon) = (s.api.base(), s.server_name.clone(), s.server_icon.clone().unwrap_or_default());
-    let (user, display, avatar) = (s.me.nickname.clone(), s.me.name().to_string(), s.me.avatar_hash.clone().unwrap_or_default());
+    let (url, name, icon) = (s.api.base(), s.server_name().to_string(), s.server_icon().unwrap_or_default().to_string());
+    let (user, display, avatar) = (s.me().nickname.clone(), s.me().name().to_string(), s.me().avatar_hash.clone().unwrap_or_default());
     let p = prefs(cx);
     if !p.knows_server(&url, &name, &icon) || !p.knows_identity(&user, &url, &display, &avatar) {
         set_prefs(cx, |p| {
@@ -505,7 +560,7 @@ fn unread_badge(n: u32, t: &Theme) -> gpui::Div {
         .border_1()
         .border_color(t.pane)
         .bg(t.critical)
-        .text_size(px(10.5))
+        .text_size(px(text::BADGE.0))
         .font_weight(FontWeight::BOLD)
         .text_color(t.on_accent)
         .child(if n > 99 { "99+".to_string() } else { n.to_string() })
@@ -534,7 +589,7 @@ fn rail_slot(id: impl Into<gpui::ElementId>, on: bool, t: &Theme) -> gpui::State
     let id = id.into();
     let group: SharedString = format!("{id:?}").into();
     let (accent, faint) = (t.accent, t.text3);
-    div().id(id).group(group.clone()).relative().w_full().flex().justify_center().cursor_pointer().child(
+    pressable(id, None, t).group(group.clone()).relative().w_full().flex().justify_center().child(
         // It grows from the hover dot to the full marker on a spring, and shrinks back on the
         // server left.
         div().absolute().left(px(0.)).w(px(3.)).rounded(px(2.)).with_spring(
@@ -608,7 +663,7 @@ impl Render for ServerTip {
             .border_1()
             .border_color(t.stroke_strong)
             .shadow_md()
-            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(self.name.clone()))
+            .child(div().text_size(px(text::CONTROL.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(self.name.clone()))
             .child(mono(self.host.clone(), t.text3))
     }
 }
@@ -635,7 +690,7 @@ impl Render for DraggedServer {
             .text_color(t.on_accent)
             .font_family(FONT)
             .font_weight(FontWeight::SEMIBOLD)
-            .text_size(px(15.))
+            .text_size(px(text::LEAD.0))
             .shadow_lg()
             .opacity(0.9)
             .map(|d| match self.picture.clone() {
@@ -680,17 +735,8 @@ impl AccountMenu {
 
     fn server_line(&self, id: (&'static str, usize), username: &str, s: &ServerRow, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let (url, user) = (s.url.clone(), username.to_string());
-        let hover = t.layer_hover;
-        div()
-            .id(id)
-            .flex()
-            .items_center()
-            .gap(px(10.))
+        list_row(id, false, t)
             .h(px(30.))
-            .px(px(10.))
-            .rounded(px(radius::INNER))
-            .cursor_pointer()
-            .hover(move |d| d.bg(hover))
             .child(server_tile(&s.name, s.picture.clone(), 20., s.on, t))
             .child(div().flex_1().min_w(px(0.)).truncate().child(body(s.name.clone(), if s.on { t.text } else { t.text2 })))
             .when(s.on, |d| d.child(icon("check", 14., t.accent)))
@@ -706,7 +752,7 @@ fn who(a: &AccountRow, size: f32, t: &Theme) -> gpui::Div {
             .flex()
             .flex_col()
             .min_w(px(0.))
-            .child(div().truncate().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(a.name.clone()))
+            .child(div().truncate().text_size(px(text::NAME.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(a.name.clone()))
             .child(mono(format!("@{}", a.username), t.text3)),
     )
 }
@@ -723,23 +769,12 @@ impl Render for AccountMenu {
                 .child(menu_rule(&t))
                 .child(div().px(px(10.)).pt(px(4.)).pb(px(2.)).child(label(tr!("Other accounts", "Outras contas"), &t)));
         }
-        let hover = t.layer_hover;
         let mut n = 0;
         for (i, a) in self.others.iter().enumerate() {
             let user = a.username.clone();
-            card = card.child(
-                div()
-                    .id(("account", i))
-                    .px(px(10.))
-                    .py(px(6.))
-                    .rounded(px(radius::INNER))
-                    .cursor_pointer()
-                    .hover(move |d| d.bg(hover))
-                    .child(who(a, 28., &t))
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.then(cx, window, |r, window, cx| r.switch_account(&user, window, cx))),
-                    ),
-            );
+            card = card.child(list_row(("account", i), false, &t).py(px(6.)).child(who(a, 28., &t)).on_click(
+                cx.listener(move |this, _, window, cx| this.then(cx, window, |r, window, cx| r.switch_account(&user, window, cx))),
+            ));
             for s in &a.servers {
                 card = card.child(div().pl(px(28.)).child(self.server_line(("other-server", n), &a.username, s, &t, cx)));
                 n += 1;

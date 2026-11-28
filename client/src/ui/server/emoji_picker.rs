@@ -6,7 +6,7 @@ use crate::emoji;
 use crate::prefs::prefs;
 use crate::session::{Picture, Session};
 use crate::text_field::{TextField, TextFieldEvent};
-use crate::theme::{current, px, radius};
+use crate::theme::{current, px, radius, text};
 use crate::ui::overlay::Dismiss;
 use crate::widgets::*;
 use gpui::prelude::FluentBuilder;
@@ -119,14 +119,14 @@ impl EmojiPicker {
 
     fn remove(&mut self, emoji: CustomEmoji, at: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
         let s = self.session.read(cx);
-        if emoji.uploaded_by != Some(s.me.id) && !s.me.role.is_admin() {
+        if emoji.uploaded_by != Some(s.me().id) && !s.me().role.is_admin() {
             return;
         }
         let session = self.session.clone();
-        let menu = cx.new(|_| super::sidebar::Menu {
-            items: vec![super::sidebar::MenuEntry::item("delete", trf!("Remove :{}:", "Remover :{}:", emoji.name), true, move |_, cx| {
+        let menu = cx.new(|_| crate::ui::overlay::Menu {
+            items: vec![crate::ui::overlay::MenuEntry::danger("delete", trf!("Remove :{}:", "Remover :{}:", emoji.name), move |_, cx| {
                 let id = emoji.id;
-                session.update(cx, |s, cx| s.call(cx, move |api| Box::pin(async move { api.delete_emoji(id).await }), |_, _, _| {}));
+                super::fire(&session, cx, move |api| async move { api.delete_emoji(id).await });
             })],
         });
         crate::ui::overlay::open_menu(menu, at, cx);
@@ -148,10 +148,10 @@ impl EmojiPicker {
                 for (i, c) in cells.clone().into_iter().enumerate() {
                     let (value, name, face): (String, String, AnyElement) = match &c {
                         Cell::Standard(e, n) => {
-                            (e.to_string(), n.clone(), div().text_size(px(22.)).child(e.to_string()).into_any_element())
+                            (e.to_string(), n.clone(), div().text_size(px(text::HERO.0)).child(e.to_string()).into_any_element())
                         }
                         Cell::Custom(ce) => {
-                            let pic = self.session.update(cx, |s, cx| s.picture(&ce.hash, cx));
+                            let pic = self.session.read(cx).picture(&ce.hash);
                             let face = match pic {
                                 Picture::Ready(image) => img(image).size(px(24.)).object_fit(gpui::ObjectFit::Contain).into_any_element(),
                                 _ => div().size(px(24.)).rounded(px(4.)).bg(t.control).into_any_element(),
@@ -159,18 +159,14 @@ impl EmojiPicker {
                             (format!(":{}:", ce.name), ce.name.clone(), face)
                         }
                     };
-                    let hover = t.layer_hover;
                     let n2 = name.clone();
                     row = row.child(
-                        div()
-                            .id(("emoji", ix * PER_ROW + i))
+                        pressable(("emoji", ix * PER_ROW + i), Some(t.layer_hover), &t)
                             .size(px(34.))
                             .flex()
                             .items_center()
                             .justify_center()
                             .rounded(px(radius::INNER))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(hover))
                             .child(face)
                             .on_hover(cx.listener(move |this, on: &bool, _, cx| {
                                 if *on {
@@ -240,38 +236,30 @@ pub fn add_emoji(session: Entity<Session>, window: &mut Window, cx: &mut App) {
             .take(32)
             .collect();
         let _ = handle.update(cx, |_, window, cx| match png {
-            Ok(png) => crate::ui::overlay::Ask::open(
-                tr!("Name the emoji", "Dê um nome ao emoji"),
-                Some(tr!("People type it as :name: in messages.", "As pessoas digitam :nome: nas mensagens.").into()),
-                tr!("Add", "Adicionar"),
-                false,
-                vec![crate::ui::overlay::Field::Text {
+            Ok(png) => crate::ui::overlay::Prompt::new(tr!("Name the emoji", "Dê um nome ao emoji"), tr!("Add", "Adicionar"))
+                .text(tr!("People type it as :name: in messages.", "As pessoas digitam :nome: nas mensagens."))
+                .field(crate::ui::overlay::Field::Text {
                     label: tr!("Name", "Nome"),
                     value: stem.clone(),
                     placeholder: "party_parrot",
                     secret: false,
                     multiline: false,
                     max: 32,
-                }],
-                window,
-                cx,
-                move |v, _, cx| {
-                    let (name, png) = (v[0].trim().trim_matches(':').to_lowercase().replace(['-', ' '], "_"), png.clone());
+                })
+                .open(window, cx, move |a, _, cx| {
+                    let (name, png) = (a.text(0).trim().trim_matches(':').to_lowercase().replace(['-', ' '], "_"), png.clone());
                     session.update(cx, |s, cx| {
                         s.call(
                             cx,
-                            move |api| {
-                                Box::pin(async move {
-                                    let up = api.upload(png, "image/png").await?;
-                                    api.add_emoji(&name, &up.hash).await
-                                })
+                            move |api| async move {
+                                let up = api.upload(png, "image/png").await?;
+                                api.add_emoji(&name, &up.hash).await
                             },
                             |_, _, cx| crate::ui::overlay::toast(tr!("Emoji added.", "Emoji adicionado."), cx),
                         )
                     });
                     None
-                },
-            ),
+                }),
             Err(e) => crate::ui::overlay::toast(e, cx),
         });
     })
@@ -282,16 +270,11 @@ impl Render for EmojiPicker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = current();
         let count = self.rows.len();
-        div()
+        popover(&t)
             .w(px(PER_ROW as f32 * 36. + 24.))
             .h(px(420.))
             .flex()
             .flex_col()
-            .rounded(px(radius::CONTROL + 2.))
-            .bg(t.popover)
-            .border_1()
-            .border_color(t.stroke_strong)
-            .shadow_lg()
             .overflow_hidden()
             .child(
                 div().flex().items_center().gap(px(6.)).p(px(10.)).child(div().flex_1().child(self.search.clone())).child(

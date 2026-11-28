@@ -2,18 +2,19 @@
 //! "end-to-end": keeping the recovery key, unlocking another computer, comparing the safety
 //! number, starting a conversation, and answering a call.
 
-use super::sidebar::{Menu, MenuEntry};
 use crate::core::types::*;
-use crate::session::Session;
+use crate::session::{PeopleIndex, Session};
 use crate::text_field::{TextField, TextFieldEvent};
-use crate::theme::{MONO, Theme, current, px, radius};
+use crate::theme::{MONO, Theme, current, px, radius, text};
 use crate::ui::overlay::{self, Ask, Dismiss, dialog_card};
+use crate::ui::overlay::{Menu, MenuEntry};
 use crate::widgets::*;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div,
 };
+use std::rc::Rc;
 
 /// A dialog's bottom row of buttons.
 fn footer(t: &Theme) -> gpui::Div {
@@ -52,7 +53,7 @@ fn step(n: &str, text: impl Into<SharedString>, t: &Theme) -> gpui::Div {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(12.))
+                .text_size(px(text::CAPTION.0))
                 .font_weight(FontWeight::BOLD)
                 .text_color(t.accent_text)
                 .child(n.to_string()),
@@ -164,12 +165,11 @@ impl Render for Backup {
                             .child(step("3", tr!("Lose it and every computer that has your key, and your old messages can't be opened again.", "Se perder o código e todos os computadores com a sua chave, as mensagens antigas não abrem mais."), &t)),
                     )
                     .child(
-                        div()
-                            .id("backup-kept")
+                        pressable("backup-kept", None, &t)
                             .flex()
                             .items_center()
                             .gap(px(10.))
-                            .cursor_pointer()
+                            .rounded(px(radius::INNER))
                             .child(checkbox(kept, &t))
                             .child(body(tr!("I put my recovery key somewhere safe", "Guardei minha chave de recuperação em um lugar seguro"), t.text))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -355,10 +355,9 @@ impl Render for Unlock {
             .child(
                 footer(&t)
                     .child(
-                        div()
-                            .id("unlock-lost")
-                            .cursor_pointer()
-                            .text_size(px(13.))
+                        pressable("unlock-lost", None, &t)
+                            .rounded(px(radius::INNER))
+                            .text_size(px(text::CONTROL.0))
                             .text_color(t.text3)
                             .hover(|s| s.underline())
                             .child(tr!("I lost my recovery key", "Perdi minha chave de recuperação"))
@@ -492,11 +491,11 @@ pub fn conversation_menu(
     let name = session.read(cx).display_name(Some(peer), None);
     let (s1, s2, s3) = (session.clone(), session.clone(), session.clone());
     let items = vec![
-        MenuEntry::item("shield-check", tr!("Compare safety number", "Comparar código de segurança"), false, move |window, cx| {
+        MenuEntry::item("shield-check", tr!("Compare safety number", "Comparar código de segurança"), move |window, cx| {
             safety_number(&s1, peer, window, cx)
         }),
         MenuEntry::rule(),
-        MenuEntry::item("delete", tr!("Delete conversation", "Apagar conversa"), true, move |window, cx| {
+        MenuEntry::danger("delete", tr!("Delete conversation", "Apagar conversa"), move |window, cx| {
             let session = s3.clone();
             let name = s3.read(cx).display_name(Some(peer), None);
             Ask::confirm_action(
@@ -515,7 +514,6 @@ pub fn conversation_menu(
         MenuEntry::item(
             "ban",
             if blocked { trf!("Unblock {}", "Desbloquear {}", name) } else { trf!("Block {}", "Bloquear {}", name) },
-            !blocked,
             move |window, cx| {
                 if blocked {
                     s2.update(cx, |s, cx| s.set_blocked(peer, false, cx));
@@ -535,7 +533,8 @@ pub fn conversation_menu(
                     move |_, cx| session.update(cx, |s, cx| s.set_blocked(peer, true, cx)),
                 );
             },
-        ),
+        )
+        .danger_if(!blocked),
     ];
     let menu = cx.new(|_| Menu { items });
     overlay::open_menu(menu, at, cx);
@@ -555,31 +554,22 @@ pub fn pick_person(session: &Entity<Session>, window: &mut Window, cx: &mut App,
             search,
             picked: std::rc::Rc::new(picked),
             everyone: None,
-            shown: (None, std::rc::Rc::new(Vec::new())),
+            shown: (None, Rc::new(Vec::new())),
             _sub: sub,
         }
     });
     overlay::open_dialog(view, window, cx);
 }
 
-/// Someone to pick, with what the search looks in.
-struct Person {
-    id: UserId,
-    /// Lowercase, as the search is.
-    name: String,
-    nickname: String,
-    online: bool,
-}
-
 struct People {
     session: Entity<Session>,
     search: Entity<TextField>,
     picked: OnPick,
-    /// Everybody but you, online first and then by name, for the `people_key` it was made for:
-    /// made again only when that changes, so typing filters without sorting anybody.
-    everyone: Option<(u64, Vec<Person>)>,
+    /// The session's index of people the search was last made from: while it is the same,
+    /// typing only filters it.
+    everyone: Option<Rc<PeopleIndex>>,
     /// Who the search shows (and whether they are online), for the search it was made for.
-    shown: (Option<String>, std::rc::Rc<Vec<(UserId, bool)>>),
+    shown: (Option<String>, Rc<Vec<(UserId, bool)>>),
     _sub: Subscription,
 }
 
@@ -589,42 +579,22 @@ const PERSON_LINE: f32 = 43.;
 
 impl People {
     fn person_line(&mut self, id: UserId, online: bool, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let Some(u) = self.session.read(cx).users.get(&id).cloned() else {
+        let Some(u) = self.session.read(cx).users().get(&id).cloned() else {
             return div().h(px(PERSON_LINE)).into_any_element();
         };
-        let img = self.session.update(cx, |s, cx| s.avatar(id, cx));
-        let hover = t.layer_hover;
-        let row = div()
-            .id(("person", u.id as u64))
-            .flex()
-            .items_center()
-            .gap(px(10.))
+        let img = self.session.read(cx).avatar(id);
+        let row = list_row(("person", u.id as u64), false, t)
             .h(px(42.))
             .px(px(8.))
-            .rounded(px(radius::INNER + 1.))
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover))
-            .child(div().relative().child(avatar(u.name(), img, 28., None)).when(online, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .right(px(-2.))
-                        .bottom(px(-2.))
-                        .size(px(10.))
-                        .rounded_full()
-                        .border_2()
-                        .border_color(t.pane)
-                        .bg(t.success),
-                )
-            }))
+            .child(presence_avatar(u.name(), img, 28., online.then_some(t.success), t))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_w(px(0.))
-                    .child(div().truncate().text_size(px(13.5)).text_color(t.text).child(u.name().to_string()))
-                    .child(div().truncate().text_size(px(11.5)).text_color(t.text3).child(format!("@{}", u.nickname))),
+                    .child(div().truncate().text_size(px(text::NAME.0)).text_color(t.text).child(u.name().to_string()))
+                    .child(div().truncate().text_size(px(text::SMALL.0)).text_color(t.text3).child(format!("@{}", u.nickname))),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
                 let picked = this.picked.clone();
@@ -648,24 +618,16 @@ impl Render for People {
         let t = current();
         let q = self.search.read(cx).text().trim().to_lowercase();
         let s = self.session.read(cx);
-        let key = super::members::people_key(s);
-        if self.everyone.as_ref().is_none_or(|(k, _)| *k != key) {
-            let me = s.me.id;
-            let mut all: Vec<Person> = s
-                .users
-                .values()
-                .filter(|u| u.id != me)
-                .map(|u| Person { id: u.id, name: u.name().to_lowercase(), nickname: u.nickname.clone(), online: s.online.contains(&u.id) })
-                .collect();
-            all.sort_by(|a, b| (!a.online, &a.name, a.id).cmp(&(!b.online, &b.name, b.id)));
-            self.everyone = Some((key, all));
+        let people = s.people();
+        if self.everyone.as_ref().is_none_or(|e| !Rc::ptr_eq(e, &people)) {
+            self.everyone = Some(people.clone());
             self.shown.0 = None;
         }
         if self.shown.0.as_deref() != Some(q.as_str()) {
-            let all = self.everyone.as_ref().map(|(_, all)| all.as_slice()).unwrap_or_default();
-            let found =
-                all.iter().filter(|p| q.is_empty() || p.name.contains(&q) || p.nickname.contains(&q)).map(|p| (p.id, p.online)).collect();
-            self.shown = (Some(q), std::rc::Rc::new(found));
+            // Everybody but you, online first and then by name.
+            let me = s.me().id;
+            let found = people.all.iter().filter(|p| p.id != me && p.matches(&q)).map(|p| (p.id, p.online)).collect();
+            self.shown = (Some(q), Rc::new(found));
         }
         let shown = self.shown.1.clone();
         let list = if shown.is_empty() {
@@ -752,7 +714,7 @@ impl Focusable for Incoming {
 impl Render for Incoming {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = current();
-        let img = self.session.update(cx, |s, cx| s.avatar(self.caller, cx));
+        let img = self.session.read(cx).avatar(self.caller);
         let name = self.session.read(cx).display_name(Some(self.caller), None);
         let conversation = self.conversation;
         dialog_card(&t, 340.).track_focus(&self.focus).child(
@@ -793,15 +755,16 @@ impl Render for Incoming {
 }
 
 fn round_button(id: &'static str, glyph: &'static str, color: gpui::Hsla, t: &Theme) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
+    let ring = t.text;
+    pressable(id, None, t)
         .flex()
         .items_center()
         .justify_center()
         .size(px(52.))
         .rounded_full()
         .bg(color)
-        .cursor_pointer()
+        // It keeps its colour under the keyboard, and wears a ring.
+        .focus_visible(move |s| s.shadow(focus_ring(ring)))
         .hover(|s| s.opacity(0.88))
         .active(|s| s.opacity(0.75))
         .child(icon(glyph, 22., t.on_accent))

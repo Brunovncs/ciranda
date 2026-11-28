@@ -23,7 +23,7 @@ pub mod updates;
 
 use crate::prefs::prefs;
 use crate::session::{Link, Session, SessionEvent};
-use crate::theme::{self, CustomColors, FONT, Theme, px, radius};
+use crate::theme::{self, CustomColors, FONT, Theme, px, radius, text};
 use crate::widgets::*;
 pub use backstage::{backstage, call_view};
 use connect::{ConnectEvent, ConnectView, Connected};
@@ -74,6 +74,8 @@ pub struct Root {
     backstage_subs: Vec<Subscription>,
     /// A colour theme's gradient, picture and moving things, behind everything.
     scene_fx: Entity<scene_fx::SceneFx>,
+    /// The rail, a view of its own so it is not drawn with every frame; made on first showing.
+    rail: Option<Entity<rail::Rail>>,
 }
 
 impl Focusable for Root {
@@ -82,12 +84,21 @@ impl Focusable for Root {
     }
 }
 
-/// The theme the settings ask for, on this window.
-pub fn theme_for(window: &Window, cx: &App) -> Theme {
-    let p = prefs(cx);
+/// The theme the settings name, or the one `CIRANDA_THEME` forces.
+fn theme_choice(cx: &App) -> theme::Choice {
     let forced = std::env::var("CIRANDA_THEME").ok();
+    theme::Choice::of(forced.as_deref().unwrap_or(&prefs(cx).theme))
+}
+
+/// Works the theme and the interface size out from the settings, the window's light or dark and
+/// Windows' accent, for every view to read (`theme::current`). Only when one of those changes:
+/// the root draws again on every frame anything animates, and the theme takes a few contrast
+/// searches to make.
+fn apply_theme(window: &Window, cx: &App) {
+    let p = prefs(cx);
+    theme::set_scale(p.ui_scale as f32 / 100.);
     let custom = p.custom_theme.as_ref().and_then(CustomColors::from_settings);
-    Theme::new(forced.as_deref().unwrap_or(&p.theme), window.appearance(), custom.as_ref())
+    theme::set_current(Theme::new(theme_choice(cx), window.appearance(), custom.as_ref()));
 }
 
 impl Root {
@@ -95,8 +106,13 @@ impl Root {
         // The theme and the interface size can change with either; parts of the window that are
         // cached (the chat, the channel and member lists) would keep the old ones, so everything
         // draws again. A slider's level shows only in what is drawn afresh anyway.
-        let mut subs = vec![cx.observe_window_appearance(window, |_, window, _| window.refresh())];
+        apply_theme(window, cx);
+        let mut subs = vec![cx.observe_window_appearance(window, |_, window, cx| {
+            apply_theme(window, cx);
+            window.refresh();
+        })];
         subs.push(cx.observe_global_in::<crate::prefs::Prefs>(window, |_, window, cx| {
+            apply_theme(window, cx);
             if !cx.global::<crate::prefs::Prefs>().redraw {
                 cx.notify();
                 return;
@@ -111,7 +127,7 @@ impl Root {
         }));
         // Where the window is, for the next start; a minimised window's place says nothing.
         subs.push(cx.observe_window_bounds(window, |_, window, cx| {
-            if tray::hwnd(window).is_some_and(crate::tray::is_minimized) {
+            if tray::hwnd(window).is_some_and(crate::taskbar::is_minimized) {
                 return;
             }
             let (b, maximized) = match window.window_bounds() {
@@ -128,8 +144,9 @@ impl Root {
             crate::prefs::set_prefs(cx, |s| s.window = Some(place));
         }));
         let view = cx.new(|cx| ConnectView::new(None, window, cx));
-        // The ring of a call from a server in the background, and every minute or so, the
-        // background servers matched against the rail again.
+        // The ring of a call from a server in the background; every minute or so, the background
+        // servers matched against the rail again; and Windows' accent, which nothing announces,
+        // followed while the System palette wears it.
         let handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             let mut tick = 0u32;
@@ -138,6 +155,10 @@ impl Root {
                 tick += 1;
                 let sync = tick.is_multiple_of(SYNC_EVERY_TICKS);
                 let Ok(()) = handle.update(cx, |_, window, cx| {
+                    if theme_choice(cx) == theme::Choice::Palette("system") && theme::accent_moved() {
+                        apply_theme(window, cx);
+                        window.refresh();
+                    }
                     let _ = this.update(cx, |root: &mut Root, cx| {
                         if root.away_ringing.is_some() {
                             crate::media::audio::cue(crate::media::audio::Cue::Ring, crate::media::voice::cue_volume(cx).max(0.6));
@@ -170,6 +191,7 @@ impl Root {
             then: None,
             backstage_subs: Vec::new(),
             scene_fx: cx.new(|_| scene_fx::SceneFx::new()),
+            rail: None,
         };
         root.subscribe_connect(&view, window, cx);
         root
@@ -291,9 +313,7 @@ pub fn loading_screen(caption_text: SharedString, t: &Theme) -> impl IntoElement
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        theme::set_scale(prefs(cx).ui_scale as f32 / 100.);
-        let t = theme_for(window, cx);
-        theme::set_current(t);
+        let t = theme::current();
         // A server, or the sign-in, taking another's place fades in as it rises into place.
         let screen: AnyElement = match &self.screen {
             Screen::Connect { view, .. } => {
@@ -307,14 +327,17 @@ impl Render for Root {
             .into_any_element(),
         };
         let theater_leaving = match &self.screen {
-            Screen::Server(v) => v.read(cx).theater_leaving.clone().map(server::theater_ghost),
+            Screen::Server(v) => v.read(cx).theater_leaving(cx).map(server::theater_ghost),
             Screen::Connect { .. } => None,
         };
         // A kept sign-in going in shows the loading screen alone, without the rail beside it.
         let resuming = self.resuming(cx);
         // So is a stream watched over the whole window.
-        let theater = matches!(&self.screen, Screen::Server(v) if v.read(cx).theater.is_some());
-        let rail = (!resuming && !theater && !prefs(cx).saved_servers.is_empty()).then(|| self.render_rail(&t, cx));
+        let theater = matches!(&self.screen, Screen::Server(v) if v.read(cx).in_theater(cx));
+        let rail = (!resuming && !theater && !prefs(cx).saved_servers.is_empty()).then(|| {
+            let root = cx.entity();
+            self.rail.get_or_insert_with(|| cx.new(|cx| rail::Rail::new(&root, cx))).clone().cached(rail::Rail::frame())
+        });
         // A colour theme's gradient and picture under everything, darkened as the page.
         let backdrop = t.backdrop.map(|_| self.scene_fx.clone());
         self.overlay.restore_focus(window, cx);
@@ -327,7 +350,7 @@ impl Render for Root {
             .relative()
             .size_full()
             .font_family(FONT)
-            .text_size(px(14.))
+            .text_size(px(text::BODY.0))
             .text_color(t.text)
             .bg(if backdrop.is_some() { gpui::black() } else { t.base })
             .flex()
@@ -341,14 +364,14 @@ impl Render for Root {
                         .absolute()
                         .bottom_0()
                         .right(px(12.))
-                        .text_size(px(10.))
-                        .line_height(px(10.))
+                        .text_size(px(text::TINY.0))
+                        .line_height(px(text::TINY.1))
                         .text_color(t.text3)
                         .opacity(0.6)
                         .child(concat!("v", env!("CARGO_PKG_VERSION"))),
                 )
             })
-            .children(self.render_overlay(&t, cx))
+            .children(self.render_overlay(&t, window, cx))
             .when(!self.toasts.is_empty(), |d| {
                 d.child(div().absolute().bottom(px(24.)).left_0().right_0().flex().flex_col().items_center().gap(px(8.)).children(
                     self.toasts.iter().map(|toast| {

@@ -20,19 +20,25 @@ mod files;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod hotkeys;
 mod icons;
+mod instance;
 mod markdown;
 mod media;
 mod motion;
 mod name_fx;
 mod news;
+mod picture;
 mod prefs;
 mod session;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod taskbar;
 mod text_field;
 mod theme;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod tray;
 mod ui;
 mod widgets;
+#[cfg(windows)]
+mod win32;
 
 use gpui::{AppContext, Bounds, QuitMode, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowOptions, size};
 
@@ -170,7 +176,7 @@ fn main() {
     let smoke = std::env::args().any(|a| a == "--smoke");
     // The installer's way to close a running Ciranda before it replaces or removes the program.
     if std::env::args().any(|a| a == "--quit") {
-        let gone = tray::quit_running(&core::settings::data_dir(), std::time::Duration::from_secs(15));
+        let gone = instance::quit_running(&core::settings::data_dir(), std::time::Duration::from_secs(15));
         std::process::exit(if gone { 0 } else { 1 });
     }
     // Before anything below, which writes to the registry and the data folder.
@@ -180,13 +186,13 @@ fn main() {
     core::install::note_version();
     let relaunched = core::update::relaunched();
     if let Some(legacy) = core::settings::legacy_dir() {
-        let Some(_harmony) = tray::Instance::claim_legacy(&legacy, relaunched) else {
+        let Some(_harmony) = instance::Instance::claim_legacy(&legacy, relaunched) else {
             log::info!("Harmony is running on {}: its window was asked to show", legacy.display());
             return;
         };
         core::settings::adopt_legacy_dir(&legacy);
     }
-    let Some(instance) = tray::Instance::claim(&core::settings::data_dir(), relaunched) else {
+    let Some(instance) = instance::Instance::claim(&core::settings::data_dir(), relaunched) else {
         log::info!("Ciranda is already running: its window was asked to show");
         return;
     };
@@ -212,7 +218,7 @@ fn main() {
     // Before the settings are read, which opens what it seals.
     core::secret::init();
     let store = core::settings::Store::load();
-    i18n::set(i18n::resolve(&store.values.language));
+    i18n::set(i18n::resolve(store.values.language));
 
     // Closing the window never closes it (see `ui::tray`): it hides, or Ciranda quits with it
     // still open so a call is left properly. Quitting when it is gone covers the platforms

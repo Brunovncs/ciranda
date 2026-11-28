@@ -393,6 +393,7 @@ impl TextField {
 
     fn restore(&mut self, s: Snapshot, cx: &mut Context<Self>) {
         self.buf.text = s.text;
+        self.buf.shown = self.buf.text.clone().into();
         self.buf.selected = s.selected;
         self.buf.reversed = false;
         self.buf.marked = None;
@@ -917,6 +918,9 @@ impl EntityInputHandler for TextField {
 #[derive(Default)]
 struct Buffer {
     text: String,
+    /// `text` as it is laid out, made once per change rather than on every layout: a caret
+    /// blinking lays the field out again.
+    shown: SharedString,
     /// The caret is at its end, or at its start when `reversed`.
     selected: Range<usize>,
     reversed: bool,
@@ -1001,6 +1005,7 @@ impl Buffer {
         let kept = self.text.chars().count() - self.text[range.clone()].chars().count();
         let new = fit(&new, self.max_chars.saturating_sub(kept));
         self.text.replace_range(range.clone(), new);
+        self.shown = self.text.clone().into();
         let inserted = range.start..range.start + new.len();
         self.move_to(inserted.end);
         self.marked = None;
@@ -1263,7 +1268,7 @@ impl Element for FieldText {
         } else if field.hidden() {
             (MASK.repeat(field.buf.text.chars().count()).into(), self.colors.text)
         } else {
-            (field.buf.text.clone().into(), self.colors.text)
+            (field.buf.shown.clone(), self.colors.text)
         };
         let run = TextRun { len: text.len(), font: style.font(), color, background_color: None, underline: None, strikethrough: None };
         let runs = match field.buf.marked.clone().filter(|_| !empty && !field.hidden()) {

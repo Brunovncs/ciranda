@@ -48,7 +48,7 @@ impl Root {
         let v = view.read(cx);
         v.call.as_ref()?;
         let s = v.session.read(cx);
-        Some(key(&s.api.base(), &s.me.nickname))
+        Some(key(&s.api.base(), &s.me().nickname))
     }
 
     /// Leaving the server on screen for another: a view in a call stays behind with it, and any
@@ -62,7 +62,7 @@ impl Root {
         let kept = {
             let view = v.read(cx);
             let s = view.session.read(cx);
-            view.call.is_some() && prefs(cx).saved_server_as(&s.api.base(), &s.me.nickname).is_some()
+            view.call.is_some() && prefs(cx).saved_server_as(&s.api.base(), &s.me().nickname).is_some()
         };
         if kept {
             self.send_backstage(v, window, cx);
@@ -76,7 +76,7 @@ impl Root {
         let session = view.read(cx).session.clone();
         let (url, username) = {
             let s = session.read(cx);
-            (s.api.base(), s.me.nickname.clone())
+            (s.api.base(), s.me().nickname.clone())
         };
         view.update(cx, |v, cx| v.set_backstage(true, window, cx));
         elsewhere::elsewhere_mut(cx).away.push(Away { session: session.clone(), url, username, held: true });
@@ -94,7 +94,7 @@ impl Root {
                 SessionEvent::SignedOut(_) => {
                     let (url, user) = {
                         let s = session.read(cx);
-                        (s.api.base(), s.me.nickname.clone())
+                        (s.api.base(), s.me().nickname.clone())
                     };
                     set_prefs(cx, |p| p.forget_token(&url, &user));
                     root.release_backstage(window, cx);
@@ -127,7 +127,7 @@ impl Root {
     pub(super) fn bring_back(&mut self, url: &str, username: &str, window: &mut Window, cx: &mut Context<Root>) -> bool {
         let Some(view) = backstage(cx) else { return false };
         let session = view.read(cx).session.clone();
-        if key(&session.read(cx).api.base(), &session.read(cx).me.nickname) != key(url, username) {
+        if key(&session.read(cx).api.base(), &session.read(cx).me().nickname) != key(url, username) {
             return false;
         }
         let mut found = false;

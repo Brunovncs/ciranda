@@ -116,23 +116,15 @@ impl Render for MicSwitched {
             )
             .child(body(text, t.text2));
         if self.choosing {
-            let mut options = vec![(String::new(), tr!("Windows default", "Padrão do Windows").to_string())];
+            let mut options = vec![(String::new(), crate::ui::settings::system_default_label().to_string())];
             options.extend(self.devices.iter().map(|d| (d.id.clone(), d.name.clone())));
             let mut list = div().id("mic-choices").flex().flex_col().gap(px(1.)).max_h(px(240.)).overflow_y_scroll();
             for (i, (id, name)) in options.into_iter().enumerate() {
                 let using = to.is_some_and(|to| to.id == id);
-                let hover = t.layer_hover;
                 list = list.child(
-                    div()
-                        .id(("mic-choice", i))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
+                    list_row(("mic-choice", i), false, &t)
                         .h(px(34.))
-                        .px(px(10.))
                         .rounded(px(radius::INNER + 1.))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
                         .child(div().flex_1().min_w(px(0.)).truncate().child(body(name, t.text)))
                         .when(using, |d| d.child(icon("check", 14., t.accent)))
                         .on_click(cx.listener(move |this, _, _, cx| this.pick(id.clone(), cx))),

@@ -38,14 +38,14 @@ thread_local! {
     static CURRENT: Cell<Option<Theme>> = const { Cell::new(None) };
 }
 
-/// The theme the window is drawn in now; the root view sets it before each frame, and views
-/// deeper down (text fields, popovers) read it.
+/// The theme the window is drawn in now, worked out by the root view when what it depends on
+/// changes (`ui::Root::apply_theme`) rather than on every frame; every view reads it.
 pub fn set_current(t: Theme) {
     CURRENT.with(|c| c.set(Some(t)));
 }
 
 pub fn current() -> Theme {
-    CURRENT.with(|c| c.get()).unwrap_or_else(|| Theme::new("midnight", WindowAppearance::Dark, None))
+    CURRENT.with(|c| c.get()).unwrap_or_else(|| Theme::new(Choice::Palette("midnight"), WindowAppearance::Dark, None))
 }
 
 /// The interface size the person picked, 0.7 to 1.8.
@@ -65,10 +65,27 @@ pub fn px(v: f32) -> gpui::Pixels {
 
 /// Type ramp, as (size, line height) in pixels.
 pub mod text {
+    /// The version in the window's corner.
+    pub const TINY: (f32, f32) = (10., 10.);
+    /// A count on a badge, a state in mono.
+    pub const BADGE: (f32, f32) = (10.5, 13.);
     pub const LABEL: (f32, f32) = (11., 14.);
+    /// A chip, the name under a choice's preview.
+    pub const SMALL: (f32, f32) = (11.5, 14.);
     pub const CAPTION: (f32, f32) = (12., 16.);
+    /// A swatch's name under it; a reply's quote, the strip over the message box.
+    pub const SWATCH: (f32, f32) = (12.5, 16.);
+    /// Text on a control: a segment, a pill, a heading in a tooltip.
+    pub const CONTROL: (f32, f32) = (13., 18.);
+    /// A name heading a menu or a row, and the settings' rail.
+    pub const NAME: (f32, f32) = (13.5, 18.);
     pub const BODY: (f32, f32) = (14., 20.);
+    /// A figure on a tile, a name worn as a preview.
+    pub const LEAD: (f32, f32) = (15., 20.);
     pub const TITLE: (f32, f32) = (16., 22.);
+    pub const HEADLINE: (f32, f32) = (20., 26.);
+    /// Your name heading your profile.
+    pub const HERO: (f32, f32) = (22., 28.);
     pub const DISPLAY: (f32, f32) = (30., 38.);
 }
 
@@ -121,21 +138,51 @@ const fn pal(v: [u32; 12], light: bool) -> Palette {
     }
 }
 
-/// Every palette: the name settings store, and the one people see. The order is the one the
-/// picker shows.
-pub fn palettes() -> [(&'static str, &'static str); 10] {
+/// Every palette and the name people see, in the order the picker shows them.
+pub fn palettes() -> [(Choice, &'static str); 10] {
     [
-        ("system", tr!("System", "Sistema")),
-        ("midnight", tr!("Midnight", "Meia-noite")),
-        ("dark", tr!("Dark", "Escuro")),
-        ("onyx", tr!("Onyx", "Ônix")),
-        ("ocean", tr!("Ocean", "Oceano")),
-        ("forest", tr!("Forest", "Floresta")),
-        ("ember", tr!("Ember", "Brasa")),
-        ("lavender", tr!("Lavender", "Lavanda")),
-        ("daylight", tr!("Daylight", "Dia claro")),
-        ("custom", tr!("Custom", "Personalizada")),
+        (Choice::Palette("system"), tr!("System", "Sistema")),
+        (Choice::Palette("midnight"), tr!("Midnight", "Meia-noite")),
+        (Choice::Palette("dark"), tr!("Dark", "Escuro")),
+        (Choice::Palette("onyx"), tr!("Onyx", "Ônix")),
+        (Choice::Palette("ocean"), tr!("Ocean", "Oceano")),
+        (Choice::Palette("forest"), tr!("Forest", "Floresta")),
+        (Choice::Palette("ember"), tr!("Ember", "Brasa")),
+        (Choice::Palette("lavender"), tr!("Lavender", "Lavanda")),
+        (Choice::Palette("daylight"), tr!("Daylight", "Dia claro")),
+        (Choice::Custom, tr!("Custom", "Personalizada")),
     ]
+}
+
+/// What the theme setting names. On disk it stays the string `key` gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Choice {
+    /// One of Ciranda's palettes, System's included, by its key.
+    Palette(&'static str),
+    /// The palette made from four colours of your own.
+    Custom,
+    Scene(Scene),
+}
+
+impl Choice {
+    /// What `key` names; one this version does not know is Midnight.
+    pub fn of(key: &str) -> Choice {
+        if key == "custom" {
+            return Choice::Custom;
+        }
+        if let Some(scene) = Scene::from_key(key) {
+            return Choice::Scene(scene);
+        }
+        palettes().into_iter().map(|(c, _)| c).find(|c| c.key() == key).unwrap_or(Choice::Palette("midnight"))
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Choice::Palette(key) => key,
+            Choice::Custom => "custom",
+            Choice::Scene(s) => s.key(),
+        }
+    }
 }
 
 fn palette(name: &str) -> Option<Palette> {
@@ -220,54 +267,114 @@ impl Backdrop {
 }
 
 /// A colour theme in the manner of Discord's: a gradient behind everything, the panes darkening
-/// it, and the greys of Discord's dark theme tinted by its two ends.
+/// it, and the greys of Discord's dark theme tinted by its two ends. Each comes with a picture over
+/// the gradient and things moving in it (`ui::scene_art`), a name style (`crate::name_fx`) and an
+/// app icon (`crate::app_icon`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Scene {
+    ViceCity,
+    MiddleEarth,
+    Bullworth,
+    Division,
+    Blocks,
+    NightCity,
+    OuterWilds,
+}
+
+/// What a colour theme is made of.
 #[derive(Clone, Copy)]
-struct Scene {
-    backdrop: Backdrop,
+pub struct SceneSpec {
+    pub backdrop: Backdrop,
     /// How strongly the panes darken the gradient (Discord's overlay multiplier): lower shows
     /// more of it.
-    dim: f32,
-    accent: u32,
+    pub dim: f32,
+    pub accent: u32,
+    /// It has a picture over its gradient.
+    pub art: bool,
+    /// How many frames a second its moving things move at; none for one that holds still.
+    pub fps: Option<u64>,
+    /// Its picture and what moves in it lie under the page's darkening (a world in daylight, which
+    /// text must read over) rather than over it (a night scene, drawn dark, whose lights should
+    /// stay bright).
+    pub art_under: bool,
 }
 
-/// Every colour theme: the name settings store, and the one people see, in the picker's order.
-pub fn scenes() -> [(&'static str, &'static str); 7] {
-    [
-        ("vicecity", "Vice City"),
-        ("middleearth", tr!("Middle-earth", "Terra Média")),
-        ("bullworth", "Bullworth"),
-        ("division", tr!("Division", "Divisão")),
-        ("blocks", tr!("Blocks", "Blocos")),
-        ("nightcity", "Night City"),
-        ("outerwilds", "Outer Wilds"),
-    ]
-}
+impl Scene {
+    /// In the picker's order.
+    pub const ALL: [Scene; 7] =
+        [Scene::ViceCity, Scene::MiddleEarth, Scene::Bullworth, Scene::Division, Scene::Blocks, Scene::NightCity, Scene::OuterWilds];
 
-fn scene(name: &str) -> Option<Scene> {
-    let s = |angle, stops, dim, accent| Scene { backdrop: Backdrop { angle, stops }, dim, accent };
-    Some(match name {
-        // Discord's own, colour for colour (its HEXAGON preset), on its blurple.
-        "vicecity" => s(135., &[(0x4645ff, 0.), (0xaf01f3, 0.3333), (0xff6698, 0.6667), (0xf89a03, 1.)], 0.8, 0x5865f2),
-        // Night in an old forest, and a ring's gold.
-        "middleearth" => s(160., &[(0x0b1f17, 0.), (0x1f4a35, 0.4), (0x8a6a2c, 0.78), (0xe2b85c, 1.)], 0.85, 0xd4a64a),
-        // A boarding school in autumn: blazer navy, brick and mustard.
-        "bullworth" => s(120., &[(0x1b2a55, 0.), (0x6b1f3a, 0.45), (0xc0392b, 0.75), (0xe8a33d, 1.)], 0.85, 0xe0533f),
-        // A dark city in winter and an agent's orange.
-        "division" => s(150., &[(0x0d0f12, 0.), (0x1f242b, 0.5), (0x7a3510, 0.82), (0xff6d10, 1.)], 0.85, 0xff6d10),
-        // Sky, grass and dirt, top to bottom; its world of blocks is drawn over it.
-        "blocks" => s(180., &[(0x7fb2ff, 0.), (0x9cc4ff, 0.55), (0x5f9b3a, 0.7), (0x79553a, 0.8), (0x3b2a1c, 1.)], 0.7, 0x62b33a),
-        // Night City: a dark street under violet haze, its neon red, and the yellow the game made
-        // its own (#fcee0a) in a corner.
-        "nightcity" => s(135., &[(0x02030a, 0.), (0x0b1033, 0.3), (0x3a0b52, 0.55), (0xc4003a, 0.82), (0xfcee0a, 1.)], 0.85, 0xfcee0a),
-        // Outer Wilds: deep space over Timber Hearth, the campfire's orange low in the corner.
-        "outerwilds" => s(160., &[(0x05070f, 0.), (0x111a3a, 0.4), (0x2b2550, 0.66), (0x7a3a2a, 0.88), (0xef7b39, 1.)], 0.85, 0xef7b39),
-        _ => return None,
-    })
-}
+    /// The name settings and the server keep it by.
+    pub fn key(self) -> &'static str {
+        match self {
+            Scene::ViceCity => "vicecity",
+            Scene::MiddleEarth => "middleearth",
+            Scene::Bullworth => "bullworth",
+            Scene::Division => "division",
+            Scene::Blocks => "blocks",
+            Scene::NightCity => "nightcity",
+            Scene::OuterWilds => "outerwilds",
+        }
+    }
 
-/// The gradient of a colour theme, for its swatch.
-pub fn scene_backdrop(name: &str) -> Option<Backdrop> {
-    scene(name).map(|s| s.backdrop)
+    pub fn from_key(key: &str) -> Option<Scene> {
+        Scene::ALL.into_iter().find(|s| s.key() == key)
+    }
+
+    /// The name people see.
+    pub fn title(self) -> &'static str {
+        match self {
+            Scene::ViceCity => "Vice City",
+            Scene::MiddleEarth => tr!("Middle-earth", "Terra Média"),
+            Scene::Bullworth => "Bullworth",
+            Scene::Division => tr!("Division", "Divisão"),
+            Scene::Blocks => tr!("Blocks", "Blocos"),
+            Scene::NightCity => "Night City",
+            Scene::OuterWilds => "Outer Wilds",
+        }
+    }
+
+    pub fn spec(self) -> SceneSpec {
+        let s = |angle, stops, dim, accent| SceneSpec {
+            backdrop: Backdrop { angle, stops },
+            dim,
+            accent,
+            art: true,
+            fps: Some(30),
+            art_under: false,
+        };
+        match self {
+            // Discord's own, colour for colour (its HEXAGON preset), on its blurple; the gradient
+            // alone.
+            Scene::ViceCity => SceneSpec {
+                art: false,
+                fps: None,
+                ..s(135., &[(0x4645ff, 0.), (0xaf01f3, 0.3333), (0xff6698, 0.6667), (0xf89a03, 1.)], 0.8, 0x5865f2)
+            },
+            // Night in an old forest, and a ring's gold.
+            Scene::MiddleEarth => s(160., &[(0x0b1f17, 0.), (0x1f4a35, 0.4), (0x8a6a2c, 0.78), (0xe2b85c, 1.)], 0.85, 0xd4a64a),
+            // A boarding school in autumn: blazer navy, brick and mustard.
+            Scene::Bullworth => s(120., &[(0x1b2a55, 0.), (0x6b1f3a, 0.45), (0xc0392b, 0.75), (0xe8a33d, 1.)], 0.85, 0xe0533f),
+            // A dark city in winter and an agent's orange.
+            Scene::Division => s(150., &[(0x0d0f12, 0.), (0x1f242b, 0.5), (0x7a3510, 0.82), (0xff6d10, 1.)], 0.85, 0xff6d10),
+            // Sky, grass and dirt, top to bottom; its world of blocks is drawn over it, in daylight,
+            // and its clouds drift slowly.
+            Scene::Blocks => SceneSpec {
+                fps: Some(12),
+                art_under: true,
+                ..s(180., &[(0x7fb2ff, 0.), (0x9cc4ff, 0.55), (0x5f9b3a, 0.7), (0x79553a, 0.8), (0x3b2a1c, 1.)], 0.7, 0x62b33a)
+            },
+            // Night City: a dark street under violet haze, its neon red, and the yellow the game made
+            // its own (#fcee0a) in a corner.
+            Scene::NightCity => {
+                s(135., &[(0x02030a, 0.), (0x0b1033, 0.3), (0x3a0b52, 0.55), (0xc4003a, 0.82), (0xfcee0a, 1.)], 0.85, 0xfcee0a)
+            }
+            // Outer Wilds: deep space over Timber Hearth, the campfire's orange low in the corner.
+            Scene::OuterWilds => {
+                s(160., &[(0x05070f, 0.), (0x111a3a, 0.4), (0x2b2550, 0.66), (0x7a3a2a, 0.88), (0xef7b39, 1.)], 0.85, 0xef7b39)
+            }
+        }
+    }
 }
 
 /// Discord's dark greys, before a colour theme tints them.
@@ -297,7 +404,7 @@ fn tints(a: u32, b: u32) -> (u32, u32) {
 }
 
 impl Theme {
-    fn from_scene(sc: Scene) -> Theme {
+    fn from_scene(sc: SceneSpec) -> Theme {
         let (tint, ink) = tints(sc.backdrop.first(), sc.backdrop.last());
         // Discord's `color-mix(in oklab, grey 100%, tint 50%)` for surfaces, 38% for text.
         let surface = |c| oklab_mix(c, tint, 50. / 150.);
@@ -344,7 +451,7 @@ impl Theme {
 
     /// What a pane looks like over the gradient, from one end to the other, for checking that
     /// text reads on all of it.
-    fn scene_panes(sc: Scene) -> Vec<u32> {
+    fn scene_panes(sc: SceneSpec) -> Vec<u32> {
         let keep = 1. - 0.8 * sc.dim;
         (0..=20).map(|i| mix(0x000000, sc.backdrop.along(i as f32 / 20.), keep)).collect()
     }
@@ -422,8 +529,8 @@ fn oklab_mix(a: u32, b: u32, t: f32) -> u32 {
 }
 
 /// The swatches drawn for a palette in the picker: background, surface, accent.
-pub fn swatches(name: &str, window: WindowAppearance, custom: Option<&CustomColors>) -> [Hsla; 3] {
-    let t = Theme::new(name, window, custom);
+pub fn swatches(choice: Choice, window: WindowAppearance, custom: Option<&CustomColors>) -> [Hsla; 3] {
+    let t = Theme::new(choice, window, custom);
     [t.base, t.pane, t.accent]
 }
 
@@ -603,8 +710,8 @@ pub struct Theme {
     pub card: Hsla,
     /// The colour theme's gradient behind the window, or none on a plain palette.
     pub backdrop: Option<Backdrop>,
-    /// The colour theme's name, for what it draws over its gradient (`ui::scene_fx`).
-    pub scene: Option<&'static str>,
+    /// The colour theme, for what it draws over its gradient (`ui::scene_fx`).
+    pub scene: Option<Scene>,
 }
 
 fn c(v: u32) -> Hsla {
@@ -612,14 +719,12 @@ fn c(v: u32) -> Hsla {
 }
 
 impl Theme {
-    pub fn new(name: &str, window: WindowAppearance, custom: Option<&CustomColors>) -> Theme {
-        let p = match name {
-            "system" => system(window),
-            "custom" => derive(custom.copied().unwrap_or_else(CustomColors::midnight)),
-            other => match scene(other) {
-                Some(sc) => return Theme { scene: scenes().into_iter().map(|(k, _)| k).find(|k| *k == other), ..Theme::from_scene(sc) },
-                None => palette(other).unwrap_or_else(|| palette("midnight").unwrap()),
-            },
+    pub fn new(choice: Choice, window: WindowAppearance, custom: Option<&CustomColors>) -> Theme {
+        let p = match choice {
+            Choice::Palette("system") => system(window),
+            Choice::Palette(name) => palette(name).unwrap_or_else(|| palette("midnight").unwrap()),
+            Choice::Custom => derive(custom.copied().unwrap_or_else(CustomColors::midnight)),
+            Choice::Scene(scene) => return Theme { scene: Some(scene), ..Theme::from_scene(scene.spec()) },
         };
         Theme::from_palette(p)
     }
@@ -707,53 +812,40 @@ fn windows_accent(_: bool) -> Option<Rgba> {
     None
 }
 
+/// Whether Windows' accent colour changed since the System palette was last worked out from it.
+#[cfg(not(windows))]
+pub fn accent_moved() -> bool {
+    false
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// The accent palette the System palette was last worked out from.
+    static ACCENT: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(windows)]
+fn accent_palette() -> Option<Vec<u8>> {
+    crate::win32::registry_binary(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent", "AccentPalette")
+}
+
+#[cfg(windows)]
+pub fn accent_moved() -> bool {
+    let now = accent_palette();
+    ACCENT.with(|a| *a.borrow() != now)
+}
+
 #[cfg(windows)]
 fn windows_accent(dark: bool) -> Option<Rgba> {
-    // The window draws the theme on every frame the root redraws; the registry is asked at most
-    // twice a second, which still follows a change of accent in Settings almost at once.
-    thread_local! {
-        static LAST: std::cell::RefCell<Option<(std::time::Instant, Option<Vec<u8>>)>> = const { std::cell::RefCell::new(None) };
-    }
-    let palette = LAST.with(|last| {
-        let mut last = last.borrow_mut();
-        match &*last {
-            Some((at, value)) if at.elapsed() < std::time::Duration::from_millis(500) => value.clone(),
-            _ => {
-                let value = registry_binary(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent", "AccentPalette");
-                *last = Some((std::time::Instant::now(), value.clone()));
-                value
-            }
-        }
-    })?;
+    let palette = accent_palette();
+    ACCENT.with(|a| *a.borrow_mut() = palette.clone());
+    let palette = palette?;
     // Eight RGBA entries, lightest to darkest; the accent itself is the fourth.
     let i = if dark { 1 } else { 4 };
     let px = palette.get(i * 4..i * 4 + 3)?;
     let (r, g, b) = (px[0], px[1], px[2]);
     let chroma = r.max(g).max(b) - r.min(g).min(b);
     (chroma >= 48).then(|| rgb(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)))
-}
-
-#[cfg(windows)]
-fn registry_binary(key: &str, value: &str) -> Option<Vec<u8>> {
-    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RegGetValueW};
-    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let mut buf = vec![0u8; 64];
-    let mut len = buf.len() as u32;
-    let ok = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            wide(key).as_ptr(),
-            wide(value).as_ptr(),
-            RRF_RT_REG_BINARY,
-            std::ptr::null_mut(),
-            buf.as_mut_ptr().cast(),
-            &mut len,
-        )
-    };
-    (ok == 0).then(|| {
-        buf.truncate(len as usize);
-        buf
-    })
 }
 
 #[cfg(test)]
@@ -779,8 +871,8 @@ mod tests {
 
     #[test]
     fn every_palette_keeps_its_text_readable() {
-        for (name, _) in palettes() {
-            let t = Theme::new(name, WindowAppearance::Dark, None);
+        for (choice, _) in palettes() {
+            let (name, t) = (choice.key(), Theme::new(choice, WindowAppearance::Dark, None));
             let (pane, base) = (rgb_of(t.pane), rgb_of(t.base));
             for (what, c) in [("text", t.text), ("text2", t.text2), ("text3", t.text3), ("accent_text", t.accent_text)] {
                 for (on, bg) in [("pane", pane), ("page", base)] {
@@ -800,7 +892,7 @@ mod tests {
     fn vice_city_is_discords_to_the_colour() {
         // What Discord's own stylesheet computes for its Vice City theme, read from the running
         // client (`.dev/vice-city/tokens.html`).
-        let t = Theme::new("vicecity", WindowAppearance::Dark, None);
+        let t = Theme::new(Choice::Scene(Scene::ViceCity), WindowAppearance::Dark, None);
         for (what, got, discord) in [
             ("text", rgb_of(t.text), 0xf6f4f0),
             ("text2", rgb_of(t.text2), 0xc2c0c0),
@@ -823,8 +915,8 @@ mod tests {
 
     #[test]
     fn colour_themes_keep_their_text_readable() {
-        for (name, _) in scenes() {
-            let sc = scene(name).unwrap();
+        for scene in Scene::ALL {
+            let (name, sc) = (scene.key(), scene.spec());
             let t = Theme::from_scene(sc);
             for bg in Theme::scene_panes(sc) {
                 for (what, c) in [("text", t.text), ("text2", t.text2), ("text3", t.text3), ("accent_text", t.accent_text)] {
@@ -843,7 +935,7 @@ mod tests {
 
     #[test]
     fn a_backdrop_runs_corner_to_corner() {
-        let b = scene("vicecity").unwrap().backdrop;
+        let b = Scene::ViceCity.spec().backdrop;
         assert_eq!(b.at(0., 0., 400., 200.), 0x4645ff);
         assert_eq!(b.at(400., 200., 400., 200.), 0xf89a03);
         assert_eq!(b.along(0.5), mix(0xaf01f3, 0xff6698, 0.5));
@@ -861,6 +953,17 @@ mod tests {
         assert_eq!(readable(0xffffff, 0xffffff, &[0x000000], 4.5), 0xffffff);
         let nudged = readable(0x777777, 0x000000, &[0xffffff], 4.5);
         assert!(contrast(nudged, 0xffffff) >= 4.5);
+    }
+
+    #[test]
+    fn every_theme_is_known_by_its_key() {
+        for (choice, _) in palettes() {
+            assert_eq!(Choice::of(choice.key()), choice);
+        }
+        for scene in Scene::ALL {
+            assert_eq!(Choice::of(scene.key()), Choice::Scene(scene));
+        }
+        assert_eq!(Choice::of("glitter"), Choice::Palette("midnight"));
     }
 
     #[test]

@@ -254,6 +254,7 @@ impl Trouble {
 #[cfg(windows)]
 mod imp {
     use super::*;
+    use crate::media::audio::RATE;
     use std::collections::{HashSet, VecDeque};
     use std::path::Path;
     use windows::Win32::Media::MediaFoundation::*;
@@ -476,7 +477,7 @@ mod imp {
         fn audio(&mut self, samples: &[i16], at: Instant) {
             let (Some(stream), Some(_)) = (self.sound, self.last_video) else { return };
             let frames = (samples.len() / 2) as i64;
-            let dur = frames * HNS / 48_000;
+            let dur = frames * HNS / RATE as i64;
             let wall = (hns(at.saturating_duration_since(self.start)) - dur).max(0);
             // Sound runs on its own clock; it follows the samples, and starts over from the
             // wall clock only after a gap (the share paused, or the system dropped some).
@@ -535,7 +536,7 @@ mod imp {
             t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
             t.SetGUID(&MF_MT_SUBTYPE, subtype)?;
             t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-            t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000)?;
+            t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE)?;
             t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
         }
         Ok(t)
@@ -564,7 +565,7 @@ mod imp {
                 let audio = writer.AddStream(&out)?;
                 let input = audio_type(&MFAudioFormat_PCM)?;
                 input.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
-                input.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 48_000 * 4)?;
+                input.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, RATE * 4)?;
                 writer.SetInputMediaType(audio, &input, None)?;
             }
             writer.BeginWriting()?;

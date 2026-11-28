@@ -97,7 +97,7 @@ impl Voice {
             return;
         }
         let capture = Capture::start(device, background);
-        let me = self.session().read(cx).me.id;
+        let me = self.session().read(cx).me().id;
         let tile = Tile::local(me, self.mid().unwrap_or(-1), TileKind::Camera, capture.preview.clone(), cx);
         self.tiles.insert(0, tile.clone());
         self.shares.camera = Some(LocalShare { capture, tile, out: Outgoing::default() });
@@ -126,7 +126,7 @@ impl Voice {
             return;
         }
         let capture = ScreenCapture::start(choice);
-        let me = self.session().read(cx).me.id;
+        let me = self.session().read(cx).me().id;
         let tile = Tile::local(me, self.mid().unwrap_or(-1), TileKind::Screen, capture.preview.clone(), cx);
         self.tiles.insert(0, tile.clone());
         self.shares.screen = Some(LocalShare { capture, tile, out: Outgoing::default() });

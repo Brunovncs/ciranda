@@ -212,16 +212,11 @@ async fn wait(progress: &Progress, d: Duration) -> Result<()> {
 }
 
 fn cancelled() -> ApiError {
-    ApiError { status: 0, code: ErrorCode::Cancelled, message: tr!("Upload cancelled.", "Envio cancelado.").into(), body: Value::Null }
+    ApiError::local(ErrorCode::Cancelled, tr!("Upload cancelled.", "Envio cancelado."))
 }
 
 fn unreadable(why: String) -> ApiError {
-    ApiError {
-        status: 0,
-        code: ErrorCode::Unknown,
-        message: trf!("Could not read that file: {}", "Não foi possível ler esse arquivo: {}", why),
-        body: Value::Null,
-    }
+    ApiError::local(ErrorCode::Unknown, trf!("Could not read that file: {}", "Não foi possível ler esse arquivo: {}", why))
 }
 
 #[cfg(test)]

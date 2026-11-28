@@ -3,9 +3,9 @@
 use super::ServerView;
 use super::composer::Composer;
 use super::picker::Picker;
-use super::sidebar::{Menu, MenuEntry};
 use crate::ui::camera::CameraDialog;
 use crate::ui::overlay::{self, toast};
+use crate::ui::overlay::{Menu, MenuEntry};
 use gpui::{AppContext, Context, Pixels, Point, Window};
 
 impl ServerView {
@@ -46,21 +46,16 @@ impl ServerView {
         let mut items = Vec::new();
         if voice.read(cx).composition().is_some() {
             let voice = voice.clone();
-            items.push(MenuEntry::item("layers", tr!("Edit layout", "Editar o layout"), false, move |window, cx| {
+            items.push(MenuEntry::item("layers", tr!("Edit layout", "Editar o layout"), move |window, cx| {
                 Composer::open(voice.clone(), window, cx);
             }));
         }
-        items.push(MenuEntry::item(
-            "screen-share",
-            tr!("Change what you share", "Trocar o que você compartilha"),
-            false,
-            move |window, cx| {
-                if let Some(this) = this.upgrade() {
-                    this.update(cx, |this, cx| this.pick_screen(window, cx));
-                }
-            },
-        ));
-        items.push(MenuEntry::item("screen-share-off", tr!("Stop sharing", "Parar de compartilhar"), true, move |_, cx| {
+        items.push(MenuEntry::item("screen-share", tr!("Change what you share", "Trocar o que você compartilha"), move |window, cx| {
+            if let Some(this) = this.upgrade() {
+                this.update(cx, |this, cx| this.pick_screen(window, cx));
+            }
+        }));
+        items.push(MenuEntry::danger("screen-share-off", tr!("Stop sharing", "Parar de compartilhar"), move |_, cx| {
             voice.update(cx, |v, cx| v.stop_screen(cx));
         }));
         overlay::open_menu_above(cx.new(|_| Menu { items }), at, cx);

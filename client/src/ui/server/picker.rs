@@ -1,12 +1,13 @@
 //! "Choose what to share": a screen or a window, with a still of each, and how to send it; or a
 //! composition of several, screens, windows and the camera, arranged on one canvas.
 
+use crate::core::settings::{Priority, ShareKind, ShareSound};
 use crate::media::camera;
 use crate::media::composite::{self, Composition, Layout};
 use crate::media::loopback;
 use crate::media::screen::{self, Resolution, ScreenChoice, ScreenSource, Sound, SourceKind};
 use crate::prefs::{prefs, set_prefs};
-use crate::theme::{current, px, radius};
+use crate::theme::{current, px, radius, text};
 use crate::ui::overlay::{Dismiss, dialog_card};
 use crate::widgets::*;
 use gpui::prelude::FluentBuilder;
@@ -47,14 +48,20 @@ pub struct Picker {
     fps: u32,
     sharp: bool,
     sound: Sound,
-    /// Starting a share, or changing one already running.
-    changing: bool,
-    /// Picking something to take a screenshot of, not to share: no stream settings.
-    snapshot: bool,
-    on_pick: OnPick,
-    /// Picking a source to add to a running composition instead: one click adds it.
-    adding: Option<OnAdd>,
+    purpose: Purpose,
     _load: Task<()>,
+}
+
+/// What the picker is for, with what to do with what is picked.
+enum Purpose {
+    /// Starting a share.
+    Start(OnPick),
+    /// Changing the share already running.
+    Change(OnPick),
+    /// Something to take a screenshot of, not to share: no stream settings.
+    Snapshot(OnPick),
+    /// A source to put on a running composition: one click adds it.
+    Add(OnAdd),
 }
 
 impl EventEmitter<Dismiss> for Picker {}
@@ -71,11 +78,17 @@ impl Picker {
         cx: &mut Context<Self>,
         on_pick: impl Fn(ScreenChoice, &mut Window, &mut App) + 'static,
     ) -> Picker {
+        let on_pick: OnPick = Rc::new(on_pick);
+        let purpose = if current.is_some() { Purpose::Change(on_pick) } else { Purpose::Start(on_pick) };
+        Picker::with(purpose, current, cx)
+    }
+
+    fn with(purpose: Purpose, current: Option<ScreenChoice>, cx: &mut Context<Self>) -> Picker {
         let p = prefs(cx);
-        let saved_kind = match p.share_kind.as_str() {
-            "window" => SourceKind::Window,
-            "composite" => SourceKind::Composite,
-            _ => SourceKind::Screen,
+        let saved_kind = match p.share_kind {
+            ShareKind::Window => SourceKind::Window,
+            ShareKind::Composite => SourceKind::Composite,
+            ShareKind::Screen => SourceKind::Screen,
         };
         let mut picker = Picker {
             focus: cx.focus_handle(),
@@ -94,16 +107,13 @@ impl Picker {
                 if p.resolution.is_empty() { Resolution::default_for_this_computer() } else { Resolution::from_setting(&p.resolution) }
             }),
             fps: current.as_ref().map(|c| c.fps).unwrap_or(if p.framerate == 0 { 30 } else { p.framerate }),
-            sharp: current.as_ref().map(|c| c.sharp).unwrap_or(p.priority != "smooth"),
-            sound: current.as_ref().map(|c| c.sound).unwrap_or(match p.share_sound.as_str() {
-                "app" => Sound::App,
-                "off" => Sound::Off,
-                _ => Sound::System,
+            sharp: current.as_ref().map(|c| c.sharp).unwrap_or(p.priority == Priority::Sharp),
+            sound: current.as_ref().map(|c| c.sound).unwrap_or(match p.share_sound {
+                ShareSound::App => Sound::App,
+                ShareSound::Off => Sound::Off,
+                ShareSound::System => Sound::System,
             }),
-            changing: current.is_some(),
-            snapshot: false,
-            on_pick: Rc::new(on_pick),
-            adding: None,
+            purpose,
             _load: Task::ready(()),
         };
         cx.on_release(|this: &mut Picker, cx| this.drop_stills(cx)).detach();
@@ -113,8 +123,7 @@ impl Picker {
 
     /// The same picker, to choose a screen or window to take a picture of.
     pub fn snapshot(cx: &mut Context<Self>, on_pick: impl Fn(ScreenChoice, &mut Window, &mut App) + 'static) -> Picker {
-        let mut picker = Picker::new(None, cx, on_pick);
-        picker.snapshot = true;
+        let mut picker = Picker::with(Purpose::Snapshot(Rc::new(on_pick)), None, cx);
         if picker.kind == SourceKind::Composite {
             picker.kind = SourceKind::Screen;
             picker.load(cx);
@@ -124,8 +133,7 @@ impl Picker {
 
     /// Every screen, window and camera, to put one more on a running composition.
     pub fn adding(cx: &mut Context<Self>, on_add: impl Fn(composite::Source, String, String, &mut Window, &mut App) + 'static) -> Picker {
-        let mut picker = Picker::new(None, cx, |_, _, _| {});
-        picker.adding = Some(Rc::new(on_add));
+        let mut picker = Picker::with(Purpose::Add(Rc::new(on_add)), None, cx);
         picker.restored = true;
         if picker.kind != SourceKind::Composite {
             picker.kind = SourceKind::Composite;
@@ -136,6 +144,14 @@ impl Picker {
 
     fn composite(&self) -> bool {
         self.kind == SourceKind::Composite
+    }
+
+    fn is_adding(&self) -> bool {
+        matches!(self.purpose, Purpose::Add(_))
+    }
+
+    fn is_snapshot(&self) -> bool {
+        matches!(self.purpose, Purpose::Snapshot(_))
     }
 
     /// The sound picked, as far as this computer can share it for `kind`: one application's alone
@@ -264,7 +280,8 @@ impl Picker {
     }
 
     fn tick(&mut self, source: composite::Source, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(add) = self.adding.clone() {
+        if let Purpose::Add(add) = &self.purpose {
+            let add = add.clone();
             let (name, app) = self.describe(&source);
             cx.emit(Dismiss);
             add(source, name, app, window, cx);
@@ -334,40 +351,51 @@ impl Picker {
             let sound = self.sound_for(source.kind);
             ScreenChoice { source, resolution: self.resolution, fps: self.fps, sharp: self.sharp, sound, composition: None }
         };
+        let on_pick = match &self.purpose {
+            Purpose::Add(_) => return,
+            Purpose::Snapshot(on_pick) => {
+                let on_pick = on_pick.clone();
+                cx.emit(Dismiss);
+                on_pick(choice, window, cx);
+                return;
+            }
+            Purpose::Start(on_pick) | Purpose::Change(on_pick) => on_pick.clone(),
+        };
         let (res, fps, sharp, kind, sound) = (self.resolution, self.fps, self.sharp, self.kind, self.sound);
-        if self.snapshot {
-            cx.emit(Dismiss);
-            (self.on_pick)(choice, window, cx);
-            return;
-        }
         set_prefs(cx, |p| {
             p.resolution = res.setting().into();
             p.framerate = fps;
-            p.priority = if sharp { "sharp" } else { "smooth" }.into();
+            p.priority = if sharp { Priority::Sharp } else { Priority::Smooth };
             p.share_kind = match kind {
-                SourceKind::Window => "window",
-                SourceKind::Composite => "composite",
-                SourceKind::Screen => "screen",
-            }
-            .into();
+                SourceKind::Window => ShareKind::Window,
+                SourceKind::Composite => ShareKind::Composite,
+                SourceKind::Screen => ShareKind::Screen,
+            };
             p.share_sound = match sound {
-                Sound::System => "system",
-                Sound::App => "app",
-                Sound::Off => "off",
-            }
-            .into();
+                Sound::System => ShareSound::System,
+                Sound::App => ShareSound::App,
+                Sound::Off => ShareSound::Off,
+            };
         });
         cx.emit(Dismiss);
-        (self.on_pick)(choice, window, cx);
+        on_pick(choice, window, cx);
     }
 
     /// A source's card: its still (or an icon) and its name, marked when picked; in a composition
     /// its place in the stack.
-    fn card(&self, key: (SourceKind, u64), title: String, size: Option<(u32, u32)>, glyph: &'static str, on: Option<usize>) -> gpui::Div {
+    fn card(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        key: (SourceKind, u64),
+        title: String,
+        size: Option<(u32, u32)>,
+        glyph: &'static str,
+        on: Option<usize>,
+    ) -> gpui::Stateful<gpui::Div> {
         let t = current();
-        let hover = t.stroke_strong;
-        let (picked, order) = (on.is_some(), on.filter(|_| self.composite() && self.adding.is_none()));
-        div()
+        let (hover, ring) = (t.stroke_strong, t.accent_text);
+        let (picked, order) = (on.is_some(), on.filter(|_| self.composite() && !self.is_adding()));
+        keyboardable(div().id(id.into()), move |s| s.border_color(ring))
             .relative()
             .w(px(214.))
             .flex()
@@ -390,7 +418,15 @@ impl Picker {
                     .gap(px(6.))
                     .px(px(10.))
                     .py(px(8.))
-                    .child(div().flex_1().min_w(px(0.)).truncate().text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).child(title))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(text::CONTROL.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child(title),
+                    )
                     .when_some(size, |d, (w, h)| d.child(mono(format!("{w}×{h}"), t.text3))),
             )
             .when_some(order, |d, i| {
@@ -405,7 +441,7 @@ impl Picker {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(12.))
+                        .text_size(px(text::CAPTION.0))
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(t.on_accent)
                         .child(format!("{}", i + 1)),
@@ -452,30 +488,28 @@ impl Render for Picker {
                             if s.kind == SourceKind::Screen { composite::Source::Screen(id) } else { composite::Source::Window(id) };
                         let on = self.ticked.iter().position(|x| *x == source);
                         grid = grid.child(
-                            self.card((s.kind, id), s.title.clone(), s.size, glyph, on)
-                                .id(("source", id))
+                            self.card(("source", id), (s.kind, id), s.title.clone(), s.size, glyph, on)
                                 .on_click(cx.listener(move |this, _, window, cx| this.tick(source.clone(), window, cx))),
                         );
                         continue;
                     }
                     let on = (Some(id) == self.picked).then_some(0);
-                    grid = grid.child(self.card((s.kind, id), s.title.clone(), s.size, glyph, on).id(("source", id)).on_click(
-                        cx.listener(move |this, e: &gpui::ClickEvent, window, cx| {
+                    grid = grid.child(self.card(("source", id), (s.kind, id), s.title.clone(), s.size, glyph, on).on_click(cx.listener(
+                        move |this, e: &gpui::ClickEvent, window, cx| {
                             this.picked = Some(id);
                             if e.click_count() == 2 {
                                 this.start(window, cx);
                             }
                             cx.notify();
-                        }),
-                    ));
+                        },
+                    )));
                 }
                 if composite {
                     for (i, c) in self.cameras.clone().into_iter().enumerate() {
                         let source = composite::Source::Camera(c.id.clone());
                         let on = self.ticked.iter().position(|x| *x == source);
                         grid = grid.child(
-                            self.card((SourceKind::Composite, i as u64), c.name.clone(), None, "camera", on)
-                                .id(("camera-source", i))
+                            self.card(("camera-source", i), (SourceKind::Composite, i as u64), c.name.clone(), None, "camera", on)
                                 .on_click(cx.listener(move |this, _, window, cx| this.tick(source.clone(), window, cx))),
                         );
                     }
@@ -511,11 +545,19 @@ impl Render for Picker {
             }
             Sound::Off => tr!("Viewers see the picture without sound.", "Quem assiste vê a imagem sem som."),
         };
-        let adding = self.adding.is_some();
-        let settings = !self.snapshot && !adding;
-        let field = |name: &'static str, control: gpui::Div| div().flex().flex_col().gap(px(6.)).child(label(name, &t)).child(control);
+        let (adding, snapshot) = (self.is_adding(), self.is_snapshot());
+        let settings = !snapshot && !adding;
+        let (heading, start) = match self.purpose {
+            Purpose::Add(_) => (tr!("Add a source", "Adicionar uma fonte"), ""),
+            Purpose::Snapshot(_) => (tr!("Send a screenshot", "Enviar uma captura de tela"), tr!("Capture", "Capturar")),
+            Purpose::Change(_) => (tr!("Change what you share", "Trocar o que você compartilha"), tr!("Use this", "Usar")),
+            Purpose::Start(_) => {
+                (tr!("Choose what to share", "Escolha o que compartilhar"), tr!("Start sharing", "Começar a compartilhar"))
+            }
+        };
+        let field = |name: &'static str, control: gpui::Div| field(name, control, &t);
         let mut kinds = vec![(SourceKind::Screen, tr!("Screens", "Telas").into()), (SourceKind::Window, tr!("Windows", "Janelas").into())];
-        if !self.snapshot {
+        if !snapshot {
             kinds.push((SourceKind::Composite, tr!("Composite", "Composição").into()));
         }
         dialog_card(&t, 720.)
@@ -526,42 +568,24 @@ impl Render for Picker {
                     .flex_col()
                     .gap(px(16.))
                     .p(px(22.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(title(
-                                if adding {
-                                    tr!("Add a source", "Adicionar uma fonte")
-                                } else if self.snapshot {
-                                    tr!("Send a screenshot", "Enviar uma captura de tela")
-                                } else if self.changing {
-                                    tr!("Change what you share", "Trocar o que você compartilha")
-                                } else {
-                                    tr!("Choose what to share", "Escolha o que compartilhar")
-                                },
-                                t.text,
-                            ))
-                            .child(caption(
-                                if adding {
-                                    tr!("It goes on top of your composition.", "Ela entra por cima da sua composição.")
-                                } else if self.snapshot {
-                                    tr!(
-                                        "It goes into your message at full size, for you to send or drop.",
-                                        "Ela entra na sua mensagem em tamanho real, para você enviar ou descartar."
-                                    )
-                                } else if composite {
-                                    tr!(
-                                        "Pick any number to start with, or none: once live you can add, move, resize and crop them.",
-                                        "Escolha quantas quiser para começar, ou nenhuma: ao vivo dá para adicionar, mover, redimensionar e cortar."
-                                    )
-                                } else {
-                                    tr!("People in the channel see it as a tile.", "Quem está no canal vê isso num quadro.")
-                                },
-                                t.text2,
-                            )),
-                    )
+                    .child(div().flex().flex_col().gap(px(2.)).child(title(heading, t.text)).child(caption(
+                        if adding {
+                            tr!("It goes on top of your composition.", "Ela entra por cima da sua composição.")
+                        } else if snapshot {
+                            tr!(
+                                "It goes into your message at full size, for you to send or drop.",
+                                "Ela entra na sua mensagem em tamanho real, para você enviar ou descartar."
+                            )
+                        } else if composite {
+                            tr!(
+                                "Pick any number to start with, or none: once live you can add, move, resize and crop them.",
+                                "Escolha quantas quiser para começar, ou nenhuma: ao vivo dá para adicionar, mover, redimensionar e cortar."
+                            )
+                        } else {
+                            tr!("People in the channel see it as a tile.", "Quem está no canal vê isso num quadro.")
+                        },
+                        t.text2,
+                    )))
                     .child(
                         div()
                             .flex()
@@ -669,20 +693,9 @@ impl Render for Picker {
                     )
                     .when(!adding, |d| {
                         d.child(
-                            button(
-                                "picker-start",
-                                if self.snapshot {
-                                    tr!("Capture", "Capturar")
-                                } else if self.changing {
-                                    tr!("Use this", "Usar")
-                                } else {
-                                    tr!("Start sharing", "Começar a compartilhar")
-                                },
-                                Kind::Primary,
-                                &t,
-                            )
-                            .when(self.picked.is_none() && !composite, inert)
-                            .on_click(cx.listener(|this, _, window, cx| this.start(window, cx))),
+                            button("picker-start", start, Kind::Primary, &t)
+                                .when(self.picked.is_none() && !composite, inert)
+                                .on_click(cx.listener(|this, _, window, cx| this.start(window, cx))),
                         )
                     }),
             )

@@ -1,29 +1,31 @@
 //! The voice stage: everyone in the channel as cards that light up while they speak, or the
 //! cameras and screens being shared as tiles, one of them big when focused; and the soundboard.
 
-use super::sidebar::live_chip;
 use super::{ServerView, VolumeSlider};
 use crate::core;
 use crate::core::settings::HotkeyAction;
 use crate::core::types::*;
 use crate::hotkeys::Combo;
 use crate::media::audio;
+use crate::media::call::Call;
 use crate::media::video::{Tile, TileKind};
 use crate::media::voice::Voice;
 use crate::prefs::{prefs, set_prefs};
 use crate::session::Session;
 use crate::theme::{MONO, Theme, current, px, radius, text};
+use crate::ui::Root;
 use crate::ui::hotkeys::Recorder;
 use crate::ui::ink::{self, InkLayer, Share};
 use crate::ui::overlay::{self, Dismiss, menu_card, menu_item, menu_rule};
 use crate::widgets::*;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, AppContext, Context, Entity, EventEmitter, Focusable, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, SharedString, SpringAnimation, StatefulInteractiveElement,
-    StyleRefinement, Styled, Window, anchored, canvas, div,
+    Animation, AnimationExt, AnyElement, App, AppContext, Context, Entity, EntityId, EventEmitter, Focusable, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, SharedString, SpringAnimation,
+    StatefulInteractiveElement, StyleRefinement, Styled, Task, WeakEntity, Window, anchored, canvas, div,
 };
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -101,10 +103,10 @@ pub fn play_clip(session: &Entity<Session>, hash: String, gain: f32, cx: &mut Ap
     };
     core::runtime().spawn(async move {
         let decoded = match cache.get(&api, &hash).await {
-            Ok((bytes, _)) => tokio::task::spawn_blocking(move || audio::decode(Arc::unwrap_or_clone(bytes)))
+            Ok((bytes, _)) => tokio::task::spawn_blocking(move || audio::decode(bytes))
                 .await
                 .unwrap_or_else(|e| Err(e.into()))
-                .map(|f| f.iter().map(|s| (s.clamp(-1., 1.) * 32767.) as i16).collect::<Arc<[i16]>>()),
+                .map(|f| f.iter().copied().map(audio::pcm::to_i16).collect::<Arc<[i16]>>()),
             Err(e) => Err(e.into()),
         };
         let gains = {
@@ -121,10 +123,110 @@ pub fn play_clip(session: &Entity<Session>, hash: String, gain: f32, cx: &mut Ap
     });
 }
 
-impl ServerView {
-    pub fn render_stage(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(call) = self.call.clone() else {
-            return super::chat::empty_state(
+/// The voice stage, as a view of its own: the people and the streams of the call, and a stream
+/// watched over the whole window. A video frame draws its tile again, and with it this and the
+/// views around it, which only draw themselves; the server's bar, channel list and members are
+/// kept as they were. It draws again whenever the server view is notified (the session, the call
+/// and who speaks all notify it).
+pub struct Stage {
+    server: WeakEntity<ServerView>,
+    root: WeakEntity<Root>,
+    session: Entity<Session>,
+    pub(super) theater: Theater,
+    pub(super) focused_tile: Option<Entity<Tile>>,
+    /// The stage's size as last laid out, which the tiles are sized to fit.
+    stage_size: Rc<std::cell::Cell<gpui::Size<Pixels>>>,
+    /// The drawings over each screen share tile, by tile.
+    ink_layers: HashMap<EntityId, Entity<InkLayer>>,
+}
+
+/// A stream watched over the whole window, with the call's controls along the bottom.
+pub(super) struct Theater {
+    /// The stream watched.
+    pub(super) tile: Option<Entity<Tile>>,
+    /// When the pointer last moved over it: its controls hide once it rests.
+    moved: Instant,
+    /// The pointer is on those controls, which keeps them up.
+    bar_hover: bool,
+    /// Draws again when the controls are due to hide.
+    wake: Task<()>,
+    /// The stream just left, drawn a moment longer over the window as it shrinks and fades
+    /// (the root draws it, so it covers the rail coming back too).
+    pub(super) leaving: Option<Entity<Tile>>,
+    /// Lets go of it once it has faded.
+    leave_wake: Task<()>,
+}
+
+impl Stage {
+    pub(super) fn new(server: &Entity<ServerView>, root: WeakEntity<Root>, session: Entity<Session>, cx: &mut Context<Self>) -> Stage {
+        cx.observe(server, |_, _, cx| cx.notify()).detach();
+        Stage {
+            server: server.downgrade(),
+            root,
+            session,
+            theater: Theater {
+                tile: None,
+                moved: Instant::now(),
+                bar_hover: false,
+                wake: Task::ready(()),
+                leaving: None,
+                leave_wake: Task::ready(()),
+            },
+            focused_tile: None,
+            stage_size: Default::default(),
+            ink_layers: HashMap::new(),
+        }
+    }
+
+    /// A handler that reaches the server view, if it is still there. Not a listener of this view:
+    /// what it does may come back to the stage (hanging up lets go of the stream watched).
+    fn on_server<E: ?Sized + 'static>(
+        &self,
+        f: impl Fn(&mut ServerView, &E, &mut Window, &mut Context<ServerView>) + 'static,
+    ) -> impl Fn(&E, &mut Window, &mut App) + 'static {
+        let server = self.server.clone();
+        move |e, window, cx| {
+            let _ = server.update(cx, |s, cx| f(s, e, window, cx));
+        }
+    }
+
+    /// The call in progress on this server.
+    fn call(&self, cx: &App) -> Option<Entity<Call>> {
+        self.server.upgrade()?.read(cx).call.clone()
+    }
+
+    fn call_place(&self, cx: &App) -> Option<Place> {
+        self.call(cx).map(|c| c.read(cx).place)
+    }
+
+    fn is_speaking(&self, place: Place, user: UserId, cx: &App) -> bool {
+        self.server.upgrade().is_some_and(|s| s.read(cx).is_speaking(place, user, cx))
+    }
+
+    fn my_share(&self, cx: &App) -> Option<Share> {
+        self.server.upgrade()?.read(cx).my_share(cx)
+    }
+
+    /// The stream watched over the whole window and the call's voice, while it is still one of
+    /// the call's streams.
+    fn live_theater(&self, cx: &App) -> Option<(Entity<Tile>, Entity<Voice>)> {
+        let tile = self.theater.tile.clone()?;
+        let voice = self.call(cx)?.read(cx).voice.clone()?;
+        voice.read(cx).tiles.contains(&tile).then_some((tile, voice))
+    }
+
+    /// Lets go of the stream watched over the window; whether there was one.
+    pub(super) fn drop_theater(&mut self, cx: &mut Context<Self>) -> bool {
+        let had = self.theater.tile.take().is_some();
+        if had {
+            cx.notify();
+        }
+        had
+    }
+
+    fn render_stage(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(call) = self.call(cx) else {
+            return empty_state(
                 "volume",
                 tr!("Not in a voice channel", "Fora de um canal de voz"),
                 tr!("Pick a voice channel on the left to join it.", "Escolha um canal de voz à esquerda para entrar."),
@@ -151,11 +253,15 @@ impl ServerView {
             .child(title(name, t.text))
             // In the title's own font and line, so the two share a baseline.
             .when(!private, |d| {
-                d.child(div().text_size(px(13.)).line_height(px(text::TITLE.1)).text_color(t.text3).relative().top(px(1.)).child(trf!(
-                    "{} here",
-                    "{} aqui",
-                    roster.len()
-                )))
+                d.child(
+                    div()
+                        .text_size(px(text::CONTROL.0))
+                        .line_height(px(text::TITLE.1))
+                        .text_color(t.text3)
+                        .relative()
+                        .top(px(1.))
+                        .child(trf!("{} here", "{} aqui", roster.len())),
+                )
             })
             .when(private, |d| {
                 d.child(chip(
@@ -198,10 +304,8 @@ impl ServerView {
         for (i, (user, kind)) in closed.into_iter().enumerate() {
             let who = self.session.read(cx).display_name(Some(user), None);
             let v = voice.clone();
-            let hover = t.layer_hover;
             row = row.child(
-                div()
-                    .id(("ghost", i))
+                pressable(("ghost", i), Some(t.layer_hover), t)
                     .flex()
                     .items_center()
                     .gap(px(6.))
@@ -211,8 +315,6 @@ impl ServerView {
                     .border_1()
                     .border_dashed()
                     .border_color(t.stroke_strong)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
                     .child(icon(if kind == TileKind::Screen { "monitor" } else { "camera" }, 13., t.text2))
                     .child(caption(trf!("{} · watch again", "{} · assistir de novo", who), t.text2))
                     .on_click(cx.listener(move |_, _, _, cx| v.update(cx, |v, cx| v.reopen_tile(user, kind, cx)))),
@@ -224,9 +326,10 @@ impl ServerView {
     /// Whether someone can be heard, from what the server says of them; your own from the call,
     /// which knows before the server does.
     fn quiet_of(&self, m: &Member, cx: &App) -> Quiet {
-        let me = self.session.read(cx).me.id;
-        let (muted, deafened) = match self.call.as_ref().map(|c| c.read(cx)) {
-            Some(c) if m.user_id == me => (c.muted || m.muted, c.deafened || m.deafened),
+        let me = self.session.read(cx).me().id;
+        let call = self.call(cx);
+        let (muted, deafened) = match call.as_ref().map(|c| c.read(cx)) {
+            Some(c) if m.user_id == me => (c.muted() || m.muted, c.deafened() || m.deafened),
             _ => (m.muted, m.deafened),
         };
         if deafened {
@@ -241,12 +344,12 @@ impl ServerView {
     }
 
     fn render_people(&mut self, roster: &[Member], place: Place, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let me = self.session.read(cx).me.id;
+        let me = self.session.read(cx).me().id;
         let mut grid = div().flex().flex_wrap().justify_center().content_center().gap(px(14.)).p(px(24.)).size_full();
         for m in roster {
             let is_speaking = self.is_speaking(place, m.user_id, cx);
             let name = self.session.read(cx).display_name(Some(m.user_id), Some(&m.nickname));
-            let image = self.session.update(cx, |s, cx| s.avatar(m.user_id, cx));
+            let image = self.session.read(cx).avatar(m.user_id);
             let (user, mid) = (m.user_id, m.mid);
             let quiet = self.quiet_of(m, cx);
             let card = keyboardable(div().id(("person", m.mid as u64)), {
@@ -273,19 +376,19 @@ impl ServerView {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::MEDIUM).child(if m.user_id == me {
+                    .child(div().text_size(px(text::BODY.0)).font_weight(gpui::FontWeight::MEDIUM).child(if m.user_id == me {
                         trf!("{} (you)", "{} (você)", name)
                     } else {
                         name
                     }))
-                    .when(m.publishes("s"), |d| d.child(live_chip(t, false))),
+                    .when(m.publishes(Feed::Screen), |d| d.child(live_chip(t, false))),
             )
             .cursor_pointer()
-            .on_click(cx.listener(move |this, e: &gpui::ClickEvent, _, cx| this.open_profile(this.session.clone(), user, e.position(), cx)))
+            .on_click(self.on_server(move |s, e: &gpui::ClickEvent, _, cx| s.open_profile(s.session.clone(), user, e.position(), cx)))
             .when(m.user_id != me, |d| {
                 d.on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(move |this, e: &MouseDownEvent, window, cx| this.peer_menu(place, user, mid, e.position, window, cx)),
+                    self.on_server(move |s, e: &MouseDownEvent, window, cx| s.peer_menu(place, user, mid, e.position, window, cx)),
                 )
             });
             grid = grid.child(arrives(speaking(card, is_speaking, radius::CARD + 2., t), ("person-in", m.mid as u64)));
@@ -399,9 +502,9 @@ impl ServerView {
     /// Someone sending no camera, among the tiles: their picture on a wash of their colour,
     /// named as the tiles are.
     fn person_tile(&mut self, m: &Member, place: Place, w: f32, h: f32, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let me = self.session.read(cx).me.id;
+        let me = self.session.read(cx).me().id;
         let name = self.session.read(cx).display_name(Some(m.user_id), Some(&m.nickname));
-        let image = self.session.update(cx, |s, cx| s.avatar(m.user_id, cx));
+        let image = self.session.read(cx).avatar(m.user_id);
         let lit = self.is_speaking(place, m.user_id, cx);
         let quiet = self.quiet_of(m, cx);
         let (user, mid) = (m.user_id, m.mid);
@@ -434,11 +537,11 @@ impl ServerView {
             t,
         )))
         .cursor_pointer()
-        .on_click(cx.listener(move |this, e: &gpui::ClickEvent, _, cx| this.open_profile(this.session.clone(), user, e.position(), cx)))
+        .on_click(self.on_server(move |s, e: &gpui::ClickEvent, _, cx| s.open_profile(s.session.clone(), user, e.position(), cx)))
         .when(user != me, |d| {
             d.on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, e: &MouseDownEvent, window, cx| this.peer_menu(place, user, mid, e.position, window, cx)),
+                self.on_server(move |s, e: &MouseDownEvent, window, cx| s.peer_menu(place, user, mid, e.position, window, cx)),
             )
         });
         arrives(speaking(card, lit, radius::CARD + 2., t), ("person-tile-in", m.mid as u64))
@@ -521,26 +624,26 @@ impl ServerView {
                         d.child(
                             tool_button(("edit-layout", id), "layers", false, gpui::white(), t)
                                 .tooltip(tip(tr!("Edit the layout", "Editar o layout"), t))
-                                .on_click(cx.listener(|this, _, window, cx| this.edit_composition(window, cx))),
+                                .on_click(self.on_server(|s, _, window, cx| s.edit_composition(window, cx))),
                         )
                     })
                     .when(local && kind == TileKind::Screen, |d| {
                         d.child(
                             tool_button(("change-share", id), "screen-share", false, gpui::white(), t)
                                 .tooltip(tip(tr!("Change what you share", "Trocar o que você compartilha"), t))
-                                .on_click(cx.listener(|this, _, window, cx| this.pick_screen(window, cx))),
+                                .on_click(self.on_server(|s, _, window, cx| s.pick_screen(window, cx))),
                         )
                         .child(
                             tool_button(("stop-share", id), "screen-share-off", false, gpui::white(), t)
                                 .tooltip(tip(tr!("Stop sharing", "Parar de compartilhar"), t))
-                                .on_click(cx.listener(|this, _, _, cx| this.stop_screen(cx))),
+                                .on_click(self.on_server(|s, _, _, cx| s.stop_screen(cx))),
                         )
                     })
                     .when(local && kind == TileKind::Camera, |d| {
                         d.child(
                             tool_button(("stop-camera", id), "camera-off", false, gpui::white(), t)
                                 .tooltip(tip(tr!("Turn the camera off", "Desligar a câmera"), t))
-                                .on_click(cx.listener(|this, _, window, cx| this.toggle_camera(window, cx))),
+                                .on_click(self.on_server(|s, _, window, cx| s.toggle_camera(window, cx))),
                         )
                     })
                     .when(has_sound, |d| {
@@ -597,10 +700,10 @@ impl ServerView {
     /// Watches a stream over the whole window: nothing around it but a bar along the bottom with
     /// the people in the call and its controls, which hides while the pointer rests.
     pub fn enter_theater(&mut self, tile: Entity<Tile>, cx: &mut Context<Self>) {
-        self.theater = Some(tile);
-        self.theater_leaving = None;
-        self.theater_bar_hover = false;
-        self.theater_moved = Instant::now() - THEATER_CONTROLS;
+        self.theater.tile = Some(tile);
+        self.theater.leaving = None;
+        self.theater.bar_hover = false;
+        self.theater.moved = Instant::now() - THEATER_CONTROLS;
         self.theater_poke(cx);
         let _ = self.root.update(cx, |_, cx| cx.notify());
         cx.notify();
@@ -609,12 +712,12 @@ impl ServerView {
     /// Back to the window as it was, out of the monitor's full screen too.
     pub fn leave_theater(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // It shrinks and fades over the window coming back, then goes.
-        self.theater_leaving = self.theater.take();
+        self.theater.leaving = self.theater.tile.take();
         let root = self.root.clone();
-        self.theater_leave_wake = cx.spawn(async move |this, cx| {
+        self.theater.leave_wake = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(THEATER_LEAVE + Duration::from_millis(30)).await;
             let _ = this.update(cx, |this, cx| {
-                this.theater_leaving = None;
+                this.theater.leaving = None;
                 cx.notify();
             });
             let _ = root.update(cx, |_, cx| cx.notify());
@@ -627,18 +730,18 @@ impl ServerView {
     }
 
     fn theater_controls_shown(&self) -> bool {
-        self.theater_bar_hover || self.theater_moved.elapsed() < THEATER_CONTROLS
+        self.theater.bar_hover || self.theater.moved.elapsed() < THEATER_CONTROLS
     }
 
     /// The pointer moved over the stream: the controls show, and hide again once it rests.
     fn theater_poke(&mut self, cx: &mut Context<Self>) {
         let shown = self.theater_controls_shown();
         // Moves come by the dozen; a new wake-up every quarter second is plenty.
-        if shown && self.theater_moved.elapsed() < Duration::from_millis(250) {
+        if shown && self.theater.moved.elapsed() < Duration::from_millis(250) {
             return;
         }
-        self.theater_moved = Instant::now();
-        self.theater_wake = cx.spawn(async move |this, cx| {
+        self.theater.moved = Instant::now();
+        self.theater.wake = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(THEATER_CONTROLS).await;
             let _ = this.update(cx, |_, cx| cx.notify());
         });
@@ -647,7 +750,7 @@ impl ServerView {
         }
     }
 
-    pub fn render_theater(
+    fn render_theater(
         &mut self,
         tile: &Entity<Tile>,
         voice: &Entity<Voice>,
@@ -655,9 +758,9 @@ impl ServerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(call) = self.call.clone() else { return div().into_any_element() };
+        let Some(call) = self.call(cx) else { return div().into_any_element() };
         let c = call.read(cx);
-        let (place, muted, deafened) = (c.place, c.muted, c.deafened);
+        let (place, muted, deafened) = (c.place, c.muted(), c.deafened());
         let private = place.conversation().is_some();
         let (camera_on, screen_on) = sharing(&self.session, Some(voice), cx);
         let roster = self.session.read(cx).roster(place).cloned().unwrap_or_default();
@@ -687,12 +790,12 @@ impl ServerView {
             .rounded(px(radius::ICON))
             .bg(gpui::black().opacity(0.55))
             .when(kind == TileKind::Screen, |d| d.child(live_chip(t, true)))
-            .child(div().text_size(px(13.)).text_color(white).child(if local {
+            .child(div().text_size(px(text::CONTROL.0)).text_color(white).child(if local {
                 trf!("{} (you)", "{} (você)", name)
             } else {
                 name.to_string()
             }))
-            .child(div().text_size(px(12.)).text_color(white.opacity(0.7)).child(if kind == TileKind::Screen {
+            .child(div().text_size(px(text::CAPTION.0)).text_color(white.opacity(0.7)).child(if kind == TileKind::Screen {
                 tr!("screen", "tela")
             } else {
                 tr!("camera", "câmera")
@@ -703,7 +806,7 @@ impl ServerView {
         const MOST: usize = 8;
         for m in roster.iter().take(MOST) {
             let person = self.session.read(cx).display_name(Some(m.user_id), Some(&m.nickname));
-            let image = self.session.update(cx, |s, cx| s.avatar(m.user_id, cx));
+            let image = self.session.read(cx).avatar(m.user_id);
             let ring = self.is_speaking(place, m.user_id, cx).then_some(t.success);
             let theirs = tiles
                 .iter()
@@ -731,7 +834,11 @@ impl ServerView {
                     )))
                     .tooltip(tip(if theirs.is_some() && !watched { trf!("{} · watch", "{} · assistir", person) } else { person }, t))
                     .when_some(theirs.filter(|_| !watched), |d, theirs| {
-                        d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.enter_theater(theirs.clone(), cx)))
+                        let fill = white.opacity(0.18);
+                        keyboardable(d, move |s| s.bg(fill))
+                            .rounded(px(radius::INNER))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| this.enter_theater(theirs.clone(), cx)))
                     }),
             );
         }
@@ -760,7 +867,7 @@ impl ServerView {
                         },
                         t,
                     ))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx))),
+                    .on_click(self.on_server(|s, _, _, cx| s.toggle_mute(cx))),
             )
             .child(
                 toggle_button("theater-deafen", ("headphones", "headphones-off"), deafened, (white, quiet), t)
@@ -774,7 +881,7 @@ impl ServerView {
                         },
                         t,
                     ))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_deafen(cx))),
+                    .on_click(self.on_server(|s, _, _, cx| s.toggle_deafen(cx))),
             )
             .child(
                 button("theater-camera", if camera_on { "camera-off" } else { "camera" }, false, white)
@@ -786,7 +893,7 @@ impl ServerView {
                         },
                         t,
                     ))
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_camera(window, cx))),
+                    .on_click(self.on_server(|s, _, window, cx| s.toggle_camera(window, cx))),
             )
             .child(
                 button("theater-screen", if screen_on { "screen-share-off" } else { "screen-share" }, false, white)
@@ -800,15 +907,14 @@ impl ServerView {
                     ))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                        self.on_server(|s, e: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
-                            this.toggle_screen(e.position, window, cx)
+                            s.toggle_screen(e.position, window, cx)
                         }),
                     ),
             )
             .child(
-                div()
-                    .id("theater-hang-up")
+                pressable("theater-hang-up", None, t)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -816,15 +922,20 @@ impl ServerView {
                     .px(px(14.))
                     .ml(px(4.))
                     .rounded(px(radius::CONTROL))
-                    .cursor_pointer()
                     .bg(t.critical)
+                    // It keeps its colour under the keyboard, and wears a ring.
+                    .focus_visible(move |s| s.shadow(focus_ring(white)))
                     .hover(|s| s.opacity(0.85))
                     .child(icon("phone-off", 18., white))
                     .tooltip(tip(if private { tr!("Hang up", "Desligar") } else { tr!("Leave the channel", "Sair do canal") }, t))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.leave_theater(window, cx);
-                        this.leave_voice(cx);
-                    })),
+                    .on_click({
+                        // One after the other, not one inside the other: hanging up comes back here.
+                        let (stage, server) = (cx.entity().downgrade(), self.server.clone());
+                        move |_, window, cx| {
+                            let _ = stage.update(cx, |this, cx| this.leave_theater(window, cx));
+                            let _ = server.update(cx, |s, cx| s.leave_voice(cx));
+                        }
+                    }),
             )
             .when(!screen_tools.is_empty(), |d| d.child(rule()).children(screen_tools))
             .child(rule())
@@ -866,11 +977,11 @@ impl ServerView {
             .child(rule())
             .child(controls)
             .on_hover(cx.listener(|this, on: &bool, _, cx| {
-                this.theater_bar_hover = *on;
+                this.theater.bar_hover = *on;
                 if !on {
                     // Off the bar, it stays a moment as after a move.
-                    this.theater_moved = Instant::now();
-                    this.theater_wake = cx.spawn(async move |this, cx| {
+                    this.theater.moved = Instant::now();
+                    this.theater.wake = cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(THEATER_CONTROLS).await;
                         let _ = this.update(cx, |_, cx| cx.notify());
                     });
@@ -902,7 +1013,7 @@ impl ServerView {
     fn ink_layer(&mut self, tile: &Entity<Tile>, cx: &mut Context<Self>) -> Option<Entity<InkLayer>> {
         let place = self.call_place(cx)?;
         let tl = tile.read(cx);
-        let mid = if tl.local { self.call.as_ref()?.read(cx).mid? } else { tl.mid };
+        let mid = if tl.local { self.call(cx)?.read(cx).mid? } else { tl.mid };
         let frame = tl.frame.as_ref().map(|f| (f.width() as f32, f.height() as f32));
         let drawable = !tl.local;
         let share = Share { place, mid };
@@ -953,7 +1064,7 @@ impl ServerView {
             out.push(
                 tool_button(("replay-save", id), "film", false, white, t)
                     .tooltip(tip(trf!("Save the last {} s", "Salvar os últimos {} s", seconds), t))
-                    .on_click(cx.listener(|this, _, _, cx| this.save_replay(cx)))
+                    .on_click(self.on_server(|s, _, _, cx| s.save_replay(cx)))
                     .into_any_element(),
             );
         }
@@ -961,13 +1072,25 @@ impl ServerView {
             out.push(
                 tool_button(("ink-clear", id), "eraser", false, white, t)
                     .tooltip(tip(tr!("Wipe the drawings on your screen", "Apagar os rabiscos na sua tela"), t))
-                    .on_click(cx.listener(|this, _, _, cx| this.clear_my_ink(cx)))
+                    .on_click(self.on_server(|s, _, _, cx| s.clear_my_ink(cx)))
                     .into_any_element(),
             );
         }
         out
     }
+}
 
+impl Render for Stage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = current();
+        match self.live_theater(cx) {
+            Some((tile, voice)) => self.render_theater(&tile, &voice, &t, window, cx),
+            None => self.render_stage(&t, window, cx),
+        }
+    }
+}
+
+impl ServerView {
     pub fn open_soundpad(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(channel) = self.call_channel(cx) else { return };
         let view = cx.new(|_| Soundpad { session: self.session.clone(), channel, menu: None, recorder: None });
@@ -1072,7 +1195,7 @@ fn name_tag(name: &str, you: bool, kind: Option<TileKind>, small: bool, t: &Them
             name.to_string()
         }))
         .when(screen, |d| {
-            d.child(div().flex_none().text_size(px(11.5)).text_color(gpui::white().opacity(0.7)).child(tr!("screen", "tela")))
+            d.child(div().flex_none().text_size(px(text::SMALL.0)).text_color(gpui::white().opacity(0.7)).child(tr!("screen", "tela")))
         })
 }
 
@@ -1143,7 +1266,7 @@ impl Soundpad {
     /// admin's tools.
     fn clip_menu(&mut self, clip: Clip, at: Point<Pixels>, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let s = self.session.read(cx);
-        let admin = s.me.role.is_admin();
+        let admin = s.me().role.is_admin();
         let server = s.api.base();
         let order: Vec<i64> = s.clips.iter().map(|c| c.id).collect();
         let id = clip.id;
@@ -1208,7 +1331,7 @@ impl Soundpad {
                 .child(menu_item("clip-delete", Some("delete"), tr!("Delete this sound", "Apagar este som"), true, t).on_click(
                     cx.listener(move |this, _, _, cx| {
                         this.menu = None;
-                        s4.update(cx, |s, cx| s.call(cx, move |api| Box::pin(async move { api.delete_clip(id).await }), |_, _, _| {}));
+                        super::fire(&s4, cx, move |api| async move { api.delete_clip(id).await });
                     }),
                 ));
         }
@@ -1220,10 +1343,10 @@ impl Render for Soundpad {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = current();
         let clips = self.session.read(cx).clips.clone();
-        let admin = self.session.read(cx).me.role.is_admin();
+        let admin = self.session.read(cx).me().role.is_admin();
         let server = self.session.read(cx).api.base();
         let bound = prefs(cx).server_clip_hotkeys(&server).cloned().unwrap_or_default();
-        let volume = prefs(cx).soundpad_volume as f32 / 100.;
+        let volume = audio::gain_from_percent(prefs(cx).soundpad_volume);
         let mut grid = div().id("clips").flex().flex_wrap().gap(px(6.)).max_h(px(300.)).overflow_y_scroll();
         if clips.is_empty() {
             grid = grid.child(caption(
@@ -1237,11 +1360,9 @@ impl Render for Soundpad {
         }
         for c in clips {
             let (id, channel, session) = (c.id, self.channel, self.session.clone());
-            let combo = bound.get(&id.to_string()).and_then(|a| Combo::parse(a));
-            let hover = t.layer_hover;
+            let combo = bound.get(&id).and_then(|a| Combo::parse(a));
             grid = grid.child(
-                div()
-                    .id(("clip", c.id as u64))
+                pressable(("clip", c.id as u64), Some(t.layer_hover), &t)
                     .w(px(112.))
                     .h(px(58.))
                     .flex()
@@ -1252,11 +1373,9 @@ impl Render for Soundpad {
                     .bg(t.layer)
                     .border_1()
                     .border_color(t.stroke)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
                     .active(|s| s.opacity(0.75))
                     .child(div().text_size(px(18.)).child(c.emoji.clone().unwrap_or_else(|| "🔊".into())))
-                    .child(div().max_w(px(100.)).truncate().text_size(px(12.)).text_color(t.text2).child(c.name.clone()))
+                    .child(div().max_w(px(100.)).truncate().text_size(px(text::CAPTION.0)).text_color(t.text2).child(c.name.clone()))
                     .when_some(combo, |d, k| {
                         d.child(
                             div()
@@ -1289,17 +1408,12 @@ impl Render for Soundpad {
                 cx.notify();
             }
         };
-        div()
+        popover(&t)
             .w(px(400.))
             .flex()
             .flex_col()
             .gap(px(12.))
             .p(px(14.))
-            .rounded(px(radius::CONTROL + 2.))
-            .bg(t.popover)
-            .border_1()
-            .border_color(t.stroke_strong)
-            .shadow_lg()
             .on_mouse_down(MouseButton::Left, cx.listener(close_menu))
             .on_mouse_down(MouseButton::Right, cx.listener(close_menu))
             .child(
@@ -1364,41 +1478,31 @@ pub(super) fn add_clip(session: Entity<Session>, window: &mut Window, cx: &mut A
         let Ok(bytes) = cx.background_executor().spawn(async move { std::fs::read(read) }).await else { return };
         let ct = super::chat::content_type_for(&file);
         let _ = window_handle.update(cx, |_, window, cx| {
-            overlay::Ask::open(
-                tr!("Add a sound", "Adicionar um som"),
-                None,
-                tr!("Add", "Adicionar"),
-                false,
-                vec![
-                    overlay::Field::Text {
-                        label: tr!("Name", "Nome"),
-                        value: name.clone(),
-                        placeholder: "",
-                        secret: false,
-                        multiline: false,
-                        max: 32,
-                    },
-                    overlay::Field::Text { label: "Emoji", value: "🔊".into(), placeholder: "", secret: false, multiline: false, max: 4 },
-                ],
-                window,
-                cx,
-                move |v, _, cx| {
-                    let (name, emoji, bytes, ct) = (v[0].trim().to_string(), v[1].trim().to_string(), bytes.clone(), ct.clone());
-                    session.update(cx, |s, cx| {
-                        s.call(
-                            cx,
-                            move |api| {
-                                Box::pin(async move {
-                                    let up = api.upload(bytes, &ct).await?;
-                                    api.add_clip(&name, (!emoji.is_empty()).then_some(emoji.as_str()), &up.hash).await
-                                })
-                            },
-                            |_, _, _| {},
-                        )
+            overlay::Prompt::new(tr!("Add a sound", "Adicionar um som"), tr!("Add", "Adicionar"))
+                .field(overlay::Field::Text {
+                    label: tr!("Name", "Nome"),
+                    value: name.clone(),
+                    placeholder: "",
+                    secret: false,
+                    multiline: false,
+                    max: 32,
+                })
+                .field(overlay::Field::Text {
+                    label: "Emoji",
+                    value: "🔊".into(),
+                    placeholder: "",
+                    secret: false,
+                    multiline: false,
+                    max: 4,
+                })
+                .open(window, cx, move |a, _, cx| {
+                    let (name, emoji, bytes, ct) = (a.text(0).trim().to_string(), a.text(1).trim().to_string(), bytes.clone(), ct.clone());
+                    super::fire(&session, cx, move |api| async move {
+                        let up = api.upload(bytes, &ct).await?;
+                        api.add_clip(&name, (!emoji.is_empty()).then_some(emoji.as_str()), &up.hash).await
                     });
                     None
-                },
-            );
+                });
         });
     })
     .detach();
