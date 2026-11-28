@@ -10,6 +10,32 @@ use crate::core::update::is_newer;
 
 pub const NEWS: &[Entry] = &[
     Entry {
+        version: "4.9.1",
+        date: (2026, 11, 28),
+        notes: &[
+            better(
+                "Lighter while you chat and call: someone typing, an upload's progress or a video no longer redraws every message on screen.",
+                "Mais leve durante conversas e chamadas: alguém digitando, o progresso de um envio ou um vídeo não redesenham mais todas as mensagens da tela.",
+            ),
+            better(
+                "Much more of the window works from the keyboard: buttons, lists and menus can be reached with Tab.",
+                "Muito mais da janela funciona pelo teclado: botões, listas e menus são alcançados com Tab.",
+            ),
+            better(
+                "Sharing your screen does no work on your own preview while its tile is closed.",
+                "Compartilhar a tela não gasta nada com a sua própria prévia enquanto o quadro dela está fechado.",
+            ),
+            fixed(
+                "Renaming a channel from the side list no longer accepts an empty name.",
+                "Renomear um canal pela lista lateral não aceita mais um nome vazio.",
+            ),
+            fixed(
+                "Undeafening after moving to another call brings your microphone back as it was.",
+                "Voltar a ouvir depois de trocar de chamada devolve o microfone como ele estava.",
+            ),
+        ],
+    },
+    Entry {
         version: "4.9.0",
         date: (2026, 11, 19),
         notes: &[
