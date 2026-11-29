@@ -10,6 +10,20 @@ use crate::core::update::is_newer;
 
 pub const NEWS: &[Entry] = &[
     Entry {
+        version: "4.9.2",
+        date: (2026, 11, 29),
+        notes: &[
+            fixed(
+                "On Windows, Ciranda no longer closes by itself, now and then, when connecting a call or a screen share runs into an error.",
+                "No Windows, o Ciranda não fecha mais sozinho, de vez em quando, se conectar uma chamada ou um compartilhamento de tela dá erro.",
+            ),
+            better(
+                "Up-to-date voice and video engine: calls no longer trust the certificates of an authority whose keys leaked in October.",
+                "Motor de voz e vídeo atualizado: as chamadas não confiam mais nos certificados de uma autoridade cujas chaves vazaram em outubro.",
+            ),
+        ],
+    },
+    Entry {
         version: "4.9.1",
         date: (2026, 11, 28),
         notes: &[
