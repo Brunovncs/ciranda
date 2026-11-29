@@ -39,7 +39,7 @@ set -euo pipefail
 
 # Pinned deliberately: mediamtx.yml is validated against this release, and
 # MediaMTX removes config keys between versions (a stale key aborts startup).
-MEDIAMTX_VERSION="${MEDIAMTX_VERSION:-1.21.2}"
+MEDIAMTX_VERSION="${MEDIAMTX_VERSION:-1.21.4}"
 PREFIX=/opt/harmony
 CONF_DIR=/etc/harmony
 ENV_FILE="$CONF_DIR/harmony.env"
@@ -142,13 +142,13 @@ else
 
   curl -fsSL "$URL" -o "$TMP/$TARBALL"
   # Each archive's SHA-256 from the release's checksums.sha256, so what gets
-  # installed as root is what MediaMTX published. They belong to 1.21.2: a
+  # installed as root is what MediaMTX published. They belong to 1.21.4: a
   # MEDIAMTX_VERSION override must bring its own, as MEDIAMTX_SHA256.
   case "${MEDIAMTX_VERSION}/${MTX_ARCH}" in
-    1.21.2/linux_amd64) MTX_SHA256=121be6e00397e473a95d83c75f4fcd3819a6af3b0e1a50889cba43ab4fab6a27 ;;
-    1.21.2/linux_arm64) MTX_SHA256=180a235374a548d9133cdd5e20f5dbd8b01317be1c86e0d7e66df585dc42ed6f ;;
-    1.21.2/linux_armv7) MTX_SHA256=bff8951f51dcb0426c306fc3fad793232f03947916370b166d10e6c73dcf9ce2 ;;
-    1.21.2/linux_armv6) MTX_SHA256=70d0680d73841e85ed8ed908a323e4e2365cec84452427e78dc339d4ef90e1bd ;;
+    1.21.4/linux_amd64) MTX_SHA256=be0c05d9c8af8338116977e7f1c3fcb409fbf882075e5ab075cf8baad76a59d2 ;;
+    1.21.4/linux_arm64) MTX_SHA256=47784081da54c0608ea4dc359f5cfb19880209434769c532b3ed3a67ea99c29d ;;
+    1.21.4/linux_armv7) MTX_SHA256=48a067993e28e409478463dc71d2ee8a82511acebc4956f685ecfeda2b0bd9ae ;;
+    1.21.4/linux_armv6) MTX_SHA256=c9fad01b59c31b434dcc25f8433624ffd09c369e2c2e0e43cb70423a546d1245 ;;
     *) MTX_SHA256="${MEDIAMTX_SHA256:-}" ;;
   esac
   if [[ -z $MTX_SHA256 ]]; then

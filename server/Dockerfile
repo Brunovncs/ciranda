@@ -23,12 +23,12 @@
 # same Node and the same Alpine, and a retagged image cannot slip in. Bumping
 # them is deliberate -- take the new tag's digest from Docker Hub, or
 #   docker buildx imagetools inspect node:<tag>
-ARG NODE_VERSION=24.22.1-alpine3.24@sha256:06d7adf3e0ef61a13f1d28682726366f97a15aa1888c934d3ecec86c33918b53
-ARG ALPINE_VERSION=3.24.3@sha256:b3413572228e34bd1c9245f5565e6cd127005655e8a7899aef33d8e83255c9e6
+ARG NODE_VERSION=24.22.3-alpine3.24@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5
+ARG ALPINE_VERSION=3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
 # Pinned for the same reason install.sh pins it: MediaMTX removes configuration
 # keys between releases, and an unknown key aborts startup rather than warning.
-ARG MEDIAMTX_VERSION=1.21.2
+ARG MEDIAMTX_VERSION=1.21.4
 
 # --------------------------------------------------------------------------
 # MediaMTX binary
@@ -48,10 +48,10 @@ RUN apk add --no-cache curl tar
 # pins the same ones.
 RUN set -eu; \
     case "${TARGETARCH}${TARGETVARIANT}" in \
-      amd64)   MTX_ARCH=linux_amd64  MTX_SHA256=121be6e00397e473a95d83c75f4fcd3819a6af3b0e1a50889cba43ab4fab6a27 ;; \
-      arm64)   MTX_ARCH=linux_arm64  MTX_SHA256=180a235374a548d9133cdd5e20f5dbd8b01317be1c86e0d7e66df585dc42ed6f ;; \
-      armv7)   MTX_ARCH=linux_armv7  MTX_SHA256=bff8951f51dcb0426c306fc3fad793232f03947916370b166d10e6c73dcf9ce2 ;; \
-      armv6)   MTX_ARCH=linux_armv6  MTX_SHA256=70d0680d73841e85ed8ed908a323e4e2365cec84452427e78dc339d4ef90e1bd ;; \
+      amd64)   MTX_ARCH=linux_amd64  MTX_SHA256=be0c05d9c8af8338116977e7f1c3fcb409fbf882075e5ab075cf8baad76a59d2 ;; \
+      arm64)   MTX_ARCH=linux_arm64  MTX_SHA256=47784081da54c0608ea4dc359f5cfb19880209434769c532b3ed3a67ea99c29d ;; \
+      armv7)   MTX_ARCH=linux_armv7  MTX_SHA256=48a067993e28e409478463dc71d2ee8a82511acebc4956f685ecfeda2b0bd9ae ;; \
+      armv6)   MTX_ARCH=linux_armv6  MTX_SHA256=c9fad01b59c31b434dcc25f8433624ffd09c369e2c2e0e43cb70423a546d1245 ;; \
       *) echo "unsupported platform: ${TARGETARCH}${TARGETVARIANT}" >&2; exit 1 ;; \
     esac; \
     curl -fsSL -o /tmp/mediamtx.tar.gz \

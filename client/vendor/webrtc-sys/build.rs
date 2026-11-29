@@ -612,24 +612,24 @@ fn libcxx_min_clang_major(libcxx: &path::Path) -> u32 {
 /// archive's hash is added.
 const WEBRTC_SHA256: &[(&str, &str)] = &[
     (
-        "https://github.com/livekit/rust-sdks/releases/download/webrtc-89d790b/webrtc-win-x64-release.zip",
-        "5c2349c960bae4f06f71c102f58552d0d09c912a142811acfcadfb7c883cbf58",
+        "https://github.com/livekit/rust-sdks/releases/download/webrtc-a545de4/webrtc-win-x64-release.zip",
+        "862403fcb248c7d8803487e4c22b8821c6130e89100cb9c69be95ef45ff46146",
     ),
     (
-        "https://github.com/livekit/rust-sdks/releases/download/webrtc-89d790b/webrtc-win-arm64-release.zip",
-        "b07a3a23fc7f98a7335e0f2334767fa4f0ed1c505e120c9b28ce114fb6fe12f4",
+        "https://github.com/livekit/rust-sdks/releases/download/webrtc-a545de4/webrtc-win-arm64-release.zip",
+        "1666ced8f6b66f95c32acb33ab7f4775f3d2222412415defae91e2634fe67624",
     ),
     (
-        "https://github.com/livekit/rust-sdks/releases/download/webrtc-89d790b/webrtc-linux-x64-release.zip",
-        "b167adad5291cea0e4d66a0454d9d52d2ad714e6b0ed70f4410317d3ebde70c5",
+        "https://github.com/livekit/rust-sdks/releases/download/webrtc-a545de4/webrtc-linux-x64-release.zip",
+        "2ece73b9a72a2cacd73d0c62ac3a414e202f37885c3c8f49dddb43c1443ac0bd",
     ),
     (
-        "https://github.com/livekit/rust-sdks/releases/download/webrtc-89d790b/webrtc-mac-arm64-release.zip",
-        "9f25fea48588deac18d68e120d18b33af7ef10f921f74b7c57f66b642262c348",
+        "https://github.com/livekit/rust-sdks/releases/download/webrtc-a545de4/webrtc-mac-arm64-release.zip",
+        "153a1f1a268b812b4a501deda6505037f29481691efec52be817f560ff09e206",
     ),
     (
-        "https://github.com/livekit/rust-sdks/releases/download/webrtc-89d790b/webrtc-mac-x64-release.zip",
-        "04eea79951eaefc1054099464f949f6dcfab9bc7460c16004811abc4f9ec15d4",
+        "https://github.com/livekit/rust-sdks/releases/download/webrtc-a545de4/webrtc-mac-x64-release.zip",
+        "c53d7d20277f7729956854f1268c372360f08732520136b559034eedae0980a2",
     ),
 ];
 
@@ -738,7 +738,7 @@ fn add_gio_headers(builder: &mut cc::Build) {
     builder.include(&glib_path_config);
 }
 
-/// The parts of LiveKit's `webrtc-sys-build` 0.3.19 this build uses, copied with their behaviour
+/// The parts of LiveKit's `webrtc-sys-build` 0.3.21 this build uses, copied with their behaviour
 /// unchanged: where libwebrtc lives (the same `scratch` directory, so an extracted copy is still
 /// found), its URL and its preprocessor defines. The crate itself also downloads and unzips
 /// libwebrtc through reqwest and zip, which this build never calls (`download_verified_webrtc`
@@ -751,7 +751,7 @@ mod webrtc_build {
     use std::{env, fs};
 
     const SCRATCH_PATH: &str = "livekit_webrtc";
-    const WEBRTC_TAG: &str = "webrtc-89d790b";
+    const WEBRTC_TAG: &str = "webrtc-a545de4";
     const IGNORE_DEFINES: [&str; 2] = ["CR_CLANG_REVISION", "CR_XCODE_VERSION"];
 
     pub fn target_os() -> String {

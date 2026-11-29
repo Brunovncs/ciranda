@@ -547,9 +547,10 @@ async fn negotiate(
     opus: &[(&str, String)],
 ) -> Result<Link, ApiError> {
     let fail = |m: String| ApiError::local(ErrorCode::MediaError, m);
-    // The bindings always pass the legacy offerToReceive options, and `false` turns receiving
-    // transceivers inactive, so watching has to ask for it.
-    let options = OfferOptions { ice_restart: false, offer_to_receive_audio: receive, offer_to_receive_video: receive };
+    // The legacy offerToReceive options, when set, turn receiving transceivers inactive on `false`,
+    // so watching has to ask for it. `into()`: an `Option<bool>` since libwebrtc 0.4, a `bool`
+    // before, and Android still compiles this file against 0.3.
+    let options = OfferOptions { ice_restart: false, offer_to_receive_audio: receive.into(), offer_to_receive_video: receive.into() };
     let offer = pc.create_offer(options).await.map_err(|e| fail(e.message))?;
     let offer_sdp = offer.to_string();
     pc.set_local_description(offer).await.map_err(|e| fail(e.message))?;
@@ -724,7 +725,7 @@ pub async fn candidate_types(ice: &[IceServer]) -> Vec<String> {
     if pc.add_transceiver_for_media(MediaType::Video, init).is_err() {
         return Vec::new();
     }
-    let options = OfferOptions { ice_restart: false, offer_to_receive_audio: false, offer_to_receive_video: true };
+    let options = OfferOptions { ice_restart: false, offer_to_receive_audio: false.into(), offer_to_receive_video: true.into() };
     if let Ok(offer) = pc.create_offer(options).await
         && pc.set_local_description(offer).await.is_ok()
     {

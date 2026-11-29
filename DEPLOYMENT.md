@@ -112,7 +112,7 @@ sudo ./install.sh
 
 The installer is safe to re-run. It:
 
-- picks the MediaMTX build matching `uname -m` and installs **v1.21.2** to
+- picks the MediaMTX build matching `uname -m` and installs **v1.21.4** to
   `/usr/local/bin/mediamtx` (pinned deliberately — MediaMTX removes config keys
   between releases, and an unknown key aborts startup);
 - installs the control server to `/opt/harmony` with `npm ci --omit=dev`;

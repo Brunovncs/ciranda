@@ -19,7 +19,7 @@ gpui = { package = "gpui-pre", version = "=0.3.7" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.7", features = ["font-kit", "wayland", "x11"] }
 # LiveKit's bindings to Google's libwebrtc: peer connections, the audio processing module (echo
 # cancellation, noise suppression), desktop capture and libyuv.
-libwebrtc = "0.3.51"
+libwebrtc = "0.4.2"
 
 anyhow = "1"
 async-channel = "2"
@@ -121,7 +121,7 @@ oo7 = { version = "0.6", default-features = false, features = ["async-std", "nat
 cpal = { version = "0.18", features = ["pulseaudio"] }
 # Wayland screen sharing goes through the desktop portal, whose D-Bus replies need a GLib main
 # loop running.
-libwebrtc = { version = "0.3.51", features = ["glib-main-loop"] }
+libwebrtc = { version = "0.4.2", features = ["glib-main-loop"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
@@ -170,6 +170,10 @@ gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
 gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
 # webrtc-sys with a Media Foundation H.264 encoder on Windows (vendor/webrtc-sys/VENDORED.md).
 webrtc-sys = { path = "vendor/webrtc-sys" }
+
+# Incremental data for the crate itself with full debug info reached 46 GB in target/.
+[profile.dev]
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
 # Media code is unusable unoptimised: decoding, scaling and segmentation run every frame.

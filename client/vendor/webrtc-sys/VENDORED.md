@@ -1,7 +1,7 @@
 # Vendored webrtc-sys
 
-This is `webrtc-sys` **0.3.48** from crates.io (LiveKit's bindings, pulled in by `libwebrtc =
-"0.3.51"`), copied from the registry source minus `.cargo-ok` and `.cargo_vcs_info.json`, and
+This is `webrtc-sys` **0.3.55** from crates.io (LiveKit's bindings, pulled in by `libwebrtc =
+"0.4.2"`), copied from the registry source minus `.cargo-ok` and `.cargo_vcs_info.json`, and
 used instead of the published crate through `client/Cargo.toml`:
 
 ```toml
@@ -15,9 +15,9 @@ whole core. This copy adds hardware H.264 encoding through Media Foundation, whi
 AMD's VCN and Intel's Quick Sync through the drivers' own encoder transforms, with nothing to
 install beyond the Windows SDK.
 
-## What differs from upstream 0.3.48
+## What differs from upstream 0.3.55
 
-`git diff --no-index <registry>/webrtc-sys-0.3.48 client/vendor/webrtc-sys` shows all of it.
+`git diff --no-index <registry>/webrtc-sys-0.3.55 client/vendor/webrtc-sys` shows all of it.
 
 1. **`build.rs`**, `"windows"` arm: links `mfplat` and `mfuuid`, compiles
    `src/mf/mf_common.cpp`, `src/mf/h264_encoder_impl.cpp` and `src/mf/mf_encoder_factory.cpp`,
@@ -57,7 +57,7 @@ install beyond the Windows SDK.
 
 5. **No `webrtc-sys-build`** (`build.rs`, `Cargo.toml`): the build script already downloads
    libwebrtc itself (`download_verified_webrtc`, with a pinned SHA-256), and of
-   `webrtc-sys-build` 0.3.19 it used only where libwebrtc lives, its URL, its name for the
+   `webrtc-sys-build` 0.3.21 it used only where libwebrtc lives, its URL, its name for the
    platform and the defines in `webrtc.ninja`. Those are copied into `build.rs` as
    `mod webrtc_build`, unchanged (same `scratch` directory, so an extracted libwebrtc is still
    found), and `regex` and `scratch` replace the dependency. That crate brought reqwest 0.12, a
