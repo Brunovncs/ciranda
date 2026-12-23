@@ -1,4 +1,4 @@
-//! Everyone on the server as the lists show them: sorted, with the lowercase names searches look
+//! Everyone on the server as the lists show them (agents, which are not people, left out): sorted, with the lowercase names searches look
 //! in, and whether each is online and in voice. Made once for each change to any of that
 //! (`Session::people_changed`) and shared by every list that asks, rather than each list copying,
 //! lowercasing and sorting everybody as it draws.
@@ -38,6 +38,7 @@ impl PeopleIndex {
         let voice: HashMap<UserId, ChannelId> = rosters.iter().flat_map(|(ch, r)| r.iter().map(move |m| (m.user_id, *ch))).collect();
         let mut all: Vec<Person> = users
             .values()
+            .filter(|u| !u.agent)
             .map(|u| Person {
                 id: u.id,
                 name: u.name().to_lowercase(),
@@ -84,7 +85,8 @@ mod tests {
 
     #[test]
     fn people_are_online_first_then_by_name_with_where_they_are_in_voice() {
-        let users = [user(1, "Zé"), user(2, "ana"), user(3, "Bia"), user(4, "Caio")].into_iter().map(|u| (u.id, u)).collect();
+        let agent = User { agent: true, ..user(5, "Claude") };
+        let users = [user(1, "Zé"), user(2, "ana"), user(3, "Bia"), user(4, "Caio"), agent].into_iter().map(|u| (u.id, u)).collect();
         let online = HashSet::from([1, 3]);
         let member: Member = serde_json::from_value(serde_json::json!({ "userId": 3, "nickname": "bia", "mid": 1 })).unwrap();
         let rosters = HashMap::from([(9, vec![member])]);

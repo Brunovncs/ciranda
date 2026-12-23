@@ -843,6 +843,25 @@ impl Api {
         self.post("/api/soundpad/reorder", json!({ "ids": ids })).await
     }
 
+    // Agents, for the owner.
+
+    pub async fn agents(&self) -> Result<Vec<Agent>> {
+        #[derive(serde::Deserialize)]
+        struct R {
+            #[serde(deserialize_with = "lenient")]
+            agents: Vec<Agent>,
+        }
+        Ok(self.get::<R>("/api/agents").await?.agents)
+    }
+
+    pub async fn add_agent(&self, name: &str, scopes: &[Scope]) -> Result<NewAgent> {
+        self.post("/api/agents", json!({ "name": name, "scopes": scopes })).await
+    }
+
+    pub async fn revoke_agent(&self, id: UserId) -> Result<Value> {
+        self.post(&format!("/api/agents/{id}/revoke"), json!({})).await
+    }
+
     // WHIP and WHEP.
 
     /// POSTs a complete offer and returns the answer and the session's resource URL.
@@ -1036,6 +1055,10 @@ pub fn friendly(code: ErrorCode, body: &Value) -> Option<String> {
             tr!("That picture is too big. 256 KB at most.", "Essa imagem é grande demais. No máximo 256 KB.")
         }
         E::ClipTooLarge => tr!("Sounds can be up to 2 MB.", "Os sons podem ter até 2 MB."),
+        E::AgentAccount => tr!("That is an agent, not a person.", "Isso é um agente, não uma pessoa."),
+        E::BadScopes => tr!("Tick at least one thing it may do.", "Marque pelo menos uma coisa que ele pode fazer."),
+        E::TooManyAgents => tr!("This server has all the agents it can hold.", "Este servidor já tem o máximo de agentes."),
+        E::NoSuchAgent => tr!("That agent is gone.", "Esse agente não existe mais."),
         E::TooManyEmojis => {
             tr!("This server has all the custom emoji it can hold.", "Este servidor já tem o máximo de emojis personalizados.")
         }

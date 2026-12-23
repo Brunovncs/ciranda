@@ -41,6 +41,8 @@ import { MusicLibrary } from './music/library.js';
 import { Music } from './music/service.js';
 import { Spotify } from './music/spotify.js';
 import { EVENTS } from './types.js';
+import { Agents } from './agents.js';
+import { mountAgentGate, mountAgents } from './routes/agents.js';
 import { mountDoor } from './routes/door.js';
 import { accountRemover, mountAccounts } from './routes/accounts.js';
 import { mountServer } from './routes/server.js';
@@ -101,6 +103,7 @@ export function createServer(config) {
   const accounts = new Accounts(db);
   ensureOwnerToken(accounts, metaStore);
 
+  const agents = new Agents(db, accounts);
   const channels = new Channels(db);
   // Hours in voice, games played and songs, for the year in review.
   const journal = new Journal(db);
@@ -363,7 +366,7 @@ export function createServer(config) {
 
   /** Everything a route module may ask for; each takes what it needs. */
   const deps = {
-    config, db, metaStore, accounts, channels, voice, files, chat, uploads, soundpad, emojis, dms, calls,
+    config, db, metaStore, accounts, agents, channels, voice, files, chat, uploads, soundpad, emojis, dms, calls,
     serverSettings, ytdlp, musicLibrary, spotify, music, monitor, rooms, limiter, loginLimiter, realtime,
     mediaSecret, mediaKeySecret, warnQuietly, followDoor, serverView, removeAccount, sendUpload,
   };
@@ -402,10 +405,14 @@ export function createServer(config) {
     return next();
   });
 
-  // In this order. The door comes after the two routes that must work
+  // In this order. The gate comes first: an agent may use a route
+  // AGENT_ROUTES names and no other, whatever the route itself would allow.
+  // The door comes after the two routes that must work
   // without it, and before everything else; within /api/channels the fixed
   // paths come before /:id (see routes/channels.js).
+  mountAgentGate(app, deps);
   mountDoor(app, deps);
+  mountAgents(app, deps);
   mountAccounts(app, deps);
   mountServer(app, deps);
   mountChannels(app, deps);

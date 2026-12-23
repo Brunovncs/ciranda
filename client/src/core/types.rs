@@ -63,6 +63,10 @@ pub enum ErrorCode {
     PictureTooLarge,
     EmojiTooLarge,
     ClipTooLarge,
+    AgentAccount,
+    BadScopes,
+    TooManyAgents,
+    NoSuchAgent,
     TooManyEmojis,
     NameTaken,
     InvalidName,
@@ -205,6 +209,9 @@ pub struct User {
     pub name_fx: Option<String>,
     #[serde(default)]
     pub created_at: i64,
+    /// A program with a token (see `Agent`): it is never online and nobody can write to it.
+    #[serde(default)]
+    pub agent: bool,
 }
 
 /// What someone online is playing, as the server last said, and since when (ms).
@@ -1128,6 +1135,50 @@ pub struct UploadSession {
     pub id: String,
     #[serde(default)]
     pub chunk_bytes: u64,
+}
+
+/// What an agent may be allowed to do (`SCOPE` in `server/src/agents.js`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Scope {
+    #[serde(rename = "sounds")]
+    Sounds,
+    #[serde(rename = "messages:read")]
+    Read,
+    #[serde(rename = "messages:write")]
+    Write,
+    #[serde(other)]
+    Unknown,
+}
+
+/// A program the owner let act on the server, with a token of its own.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Agent {
+    pub id: UserId,
+    pub nickname: String,
+    pub name: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub scopes: Vec<Scope>,
+    #[serde(default)]
+    pub last_used_at: Option<i64>,
+    /// The last few things it did, newest first.
+    #[serde(default, deserialize_with = "lenient")]
+    pub actions: Vec<AgentAction>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct AgentAction {
+    pub action: String,
+    #[serde(default)]
+    pub about: String,
+    pub at: i64,
+}
+
+/// `POST /api/agents`: the only time the token is ever said.
+#[derive(Deserialize)]
+pub struct NewAgent {
+    pub agent: Agent,
+    pub token: String,
 }
 
 /// `GET /api/server/storage`: the upload quota and how much of it is used.

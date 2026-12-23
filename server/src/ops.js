@@ -149,7 +149,8 @@ export function mountOps(app, deps) {
         message: 'The owner keeps the role. Reset the owner key to hand the server over.',
       });
     }
-    const { user } = accounts.setRole(target.id, role);
+    const { ok, error, user } = accounts.setRole(target.id, role);
+    if (!ok) return res.status(400).json({ error, message: 'An agent has no role to change.' });
     // Nobody else knows a banned account is there, so there is nobody to tell.
     if (user.banned_at == null) realtime.announceUser(user);
     return res.json({ ok: true, user: opsAccount(user, online()) });
@@ -175,7 +176,7 @@ export function mountOps(app, deps) {
     if (!target) return noSuchUser(res);
     const result = await accounts.changePassword(target.id, req.body?.password);
     if (!result.ok) {
-      return res.status(400).json({ error: result.error, message: 'Use at least 6 characters.' });
+      return res.status(400).json({ error: result.error, message: result.error === 'agent_account' ? 'An agent has no password.' : 'Use at least 6 characters.' });
     }
     realtime.closeUser(target.id);
     loginLimiter.clear(target.nickname);

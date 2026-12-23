@@ -156,11 +156,11 @@ export class Accounts {
       // Not the banned: to everybody else on the server they are gone, as if
       // removed, though their row stays to keep the name taken.
       list: db.prepare(
-        'SELECT id, nickname, display_name, role, avatar_hash, name_fx, created_at '
+        'SELECT id, nickname, display_name, role, avatar_hash, name_fx, created_at, is_agent '
         + 'FROM users WHERE banned_at IS NULL ORDER BY nickname',
       ),
       listAll: db.prepare(
-        'SELECT id, nickname, display_name, role, avatar_hash, name_fx, created_at, banned_at '
+        'SELECT id, nickname, display_name, role, avatar_hash, name_fx, created_at, banned_at, is_agent '
         + 'FROM users ORDER BY nickname',
       ),
       countBanned: db.prepare('SELECT COUNT(*) AS n FROM users WHERE banned_at IS NOT NULL'),
@@ -347,6 +347,7 @@ export class Accounts {
     if (typeof password !== 'string' || password.length < 6) {
       return { ok: false, error: 'weak_password' };
     }
+    if (this.byId(userId)?.is_agent) return { ok: false, error: 'agent_account' };
     const hash = await hashPassword(password);
     this.#db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hash, userId);
     // Every other device holding a session for this account loses it, which is
@@ -431,6 +432,7 @@ export class Accounts {
     if (!ROLES.includes(role)) return { ok: false, error: 'invalid_role' };
     const user = this.#q.byId.get(userId);
     if (!user) return { ok: false, error: 'no_such_user' };
+    if (user.is_agent) return { ok: false, error: 'agent_account' };
     // The last owner cannot demote themselves: a server with no owner has no
     // way back short of editing the database by hand.
     if (user.role === ROLE.owner && role !== ROLE.owner && this.#q.countOwners.get().n <= 1) {
@@ -582,6 +584,8 @@ export const publicUser = (u) => (u ? {
   // An effect on their name, one of NAME_FX, or null for a plain one.
   nameFx: u.name_fx ?? null,
   createdAt: u.created_at,
+  // A program with a token (agents.js), and not somebody who can be online or answer.
+  agent: Boolean(u.is_agent),
 } : null);
 
 /**

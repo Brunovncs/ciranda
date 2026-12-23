@@ -12,6 +12,7 @@
 // they know; `message` is what they show for one they do not. So a message
 // may be reworded freely, and a code never may.
 
+import { MAX_AGENTS } from '../agents.js';
 import { MAX_EMOJI_BYTES, MAX_EMOJIS } from '../emojis.js';
 import { MAX_AVATAR_BYTES, MAX_FILE_LIMIT, allowedTypes } from '../file-store.js';
 import { MAX_CLIP_BYTES } from '../soundpad.js';
@@ -37,6 +38,7 @@ const NAME_RULES = {
   channel: 'Give it a name of 1-32 characters.',
   group: 'Give the group a name.',
   clip: 'Give the clip a name.',
+  agent: 'Give the agent a name.',
   emoji: 'Names are 2-32 characters of a-z, 0-9 and _ -- it becomes the :trigger:.',
 };
 
@@ -79,9 +81,18 @@ const ERRORS = {
   bad_name_fx: [400, 'No such name effect.'],
   invalid_role: [400, 'Role must be owner, admin or member.'],
   last_owner: [400, 'There has to be at least one owner.'],
+  agent_account: [400, 'That is an agent, not a person. It has a token and what the token is for, nothing else.'],
   cannot_remove_owner: [403, 'The owner cannot be removed. Hand ownership over first.'],
   bad_year: [400, 'That is not a year to look back on.'],
   bad_tz: [400, 'That is not a time zone.'],
+
+  // ----------------------------------------------------------- agents
+  bad_agent_token: [401, 'That agent token is not valid here, or was revoked.'],
+  not_for_agents: [403, 'Agents cannot do that.'],
+  missing_scope: [403, 'This agent was not given permission for that.'],
+  bad_scopes: [400, 'Say what the agent may do: sounds, messages:read, messages:write.'],
+  too_many_agents: [400, `This server is at its limit of ${MAX_AGENTS} agents.`],
+  no_such_agent: [404, 'No such agent.'],
 
   // ----------------------------------------------------------- pictures and files
   bad_hash: [400, 'That is not an uploaded file.'],

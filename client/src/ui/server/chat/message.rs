@@ -70,6 +70,7 @@ impl MessageList {
         let name_fx = author.and_then(|u| u.name_fx.clone());
         // Rank means nothing between two people.
         let role = author.map(|u| u.role).filter(|_| !private);
+        let agent = author.is_some_and(|u| u.agent);
         let avatar_img = m.user_id.and_then(|u| s.avatar(u));
         let refused = m.private.as_ref().is_some_and(|p| p.out_of_place());
         let unconfirmed = m.private.as_ref().is_some_and(|p| p.unconfirmed());
@@ -226,6 +227,7 @@ impl MessageList {
                         ))
                         .when(role == Some(Role::Owner), |d| d.child(icon("crown", 12., t.caution)))
                         .when(role == Some(Role::Admin), |d| d.child(icon("shield", 12., t.accent)))
+                        .when(agent, |d| d.child(chip(tr!("agent", "agente"), t.accent)))
                         .child(
                             div()
                                 .id(("time", m.id as u64))

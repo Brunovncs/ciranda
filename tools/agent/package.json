@@ -1,0 +1,25 @@
+{
+  "name": "@ciranda/agent",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Ciranda for AI agents: an MCP server and a command line over the server's HTTP API",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "ciranda-agent": "ciranda.mjs",
+    "ciranda-mcp": "mcp.mjs"
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.js\""
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/server": "2.6.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.6.0"
+  }
+}

@@ -22,6 +22,8 @@ export function mountDoor(app, {
    */
   function requirePassword(req, res, next) {
     if (!serverSettings.passwordRequired) return next();
+    // Its token was the owner's to give, and the gate has already held it to what it may ask.
+    if (req.agent) return next();
 
     const key = req.ip ?? 'unknown';
     const gate = limiter.check(key);
@@ -84,7 +86,8 @@ export function mountDoor(app, {
       // `activity`: `presence:activity` and the `activity` broadcast (what people play).
       // `name-fx`: POST /api/accounts/name-fx. `name-styles`: it also takes the theme
       // styles in NAME_FX (vicecity…). `retro`: GET /api/retro/:year.
-      features: ['inbox', 'replies', 'edit-history', 'ink', 'dm-clear', 'mentions', 'activity', 'name-fx', 'name-styles', 'retro', 'typing'],
+      // `agents`: the owner's list of them, /api/agents.
+      features: ['inbox', 'replies', 'edit-history', 'ink', 'dm-clear', 'mentions', 'activity', 'name-fx', 'name-styles', 'retro', 'typing', 'agents'],
       ...(authed
         ? {
             name: serverSettings.name,

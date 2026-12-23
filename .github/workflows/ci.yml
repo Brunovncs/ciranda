@@ -45,6 +45,9 @@ jobs:
           cache-dependency-path: server/package-lock.json
       - run: npm ci --no-audit --no-fund
       - run: npm test
+      # The agents' command line and MCP server, against the server above.
+      - run: npm ci --no-audit --no-fund && npm test
+        working-directory: tools/agent
 
   # The image docker/ builds, for x86-64 and for arm64 (a Raspberry Pi) under QEMU, so a change
   # that breaks either shows here and not on someone's server. Built, never pushed; the layers

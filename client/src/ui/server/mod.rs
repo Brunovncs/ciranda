@@ -3,6 +3,7 @@
 
 mod account;
 mod admin;
+mod agents;
 mod channel_actions;
 pub mod chat;
 mod composer;

@@ -51,6 +51,7 @@ struct Facts {
     role: Option<Role>,
     joined: Option<(String, String)>,
     online: bool,
+    agent: bool,
     voice: Option<String>,
     blocked: bool,
     name_fx: Option<String>,
@@ -81,6 +82,7 @@ impl ProfileCard {
             nickname: user.map(|u| u.nickname.clone()),
             role: user.map(|u| u.role),
             joined: user.filter(|u| u.created_at > 0).map(|u| crate::ui::settings::profile::joined(u.created_at)),
+            agent: user.is_some_and(|u| u.agent),
             online: me || s.online().contains(&self.user),
             voice,
             blocked: s.blocked.contains(&self.user),
@@ -173,6 +175,7 @@ impl gpui::Render for ProfileCard {
         let rank = match f.role {
             Some(Role::Owner) => Some(("crown", tr!("Owner of the server", "Dono do servidor"), t.caution)),
             Some(Role::Admin) => Some(("shield", tr!("Admin", "Admin"), t.accent)),
+            _ if f.agent => Some(("sparkles", tr!("Agent: a program, not a person", "Agente: um programa, não uma pessoa"), t.accent)),
             _ => None,
         };
         let presence = match (&f.voice, f.online) {
@@ -215,7 +218,9 @@ impl gpui::Render for ProfileCard {
             .gap(px(12.))
             .rounded(px(radius::CONTROL + 2.))
             .bg(t.layer)
-            .child(Self::fact(if f.voice.is_some() { "headphones" } else { "radio" }, tr!("Now", "Agora"), presence, None, &t))
+            .when(!f.agent, |d| {
+                d.child(Self::fact(if f.voice.is_some() { "headphones" } else { "radio" }, tr!("Now", "Agora"), presence, None, &t))
+            })
             .when_some(f.playing.clone(), |d, (game, since)| {
                 d.child(Self::fact("gamepad", tr!("Playing", "Jogando"), game, played_for(since), &t))
             })
@@ -234,15 +239,15 @@ impl gpui::Render for ProfileCard {
             });
 
         let no_messages = matches!(self.session.read(cx).vault.state, crate::dm::KeyState::Unsupported);
-        let actions = if no_messages && !f.me {
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(6.))
-                .py(px(4.))
-                .child(icon("lock", 12., t.text3))
-                .child(caption(tr!("This server has no private messages.", "Este servidor não tem mensagens privadas."), t.text3))
+        let actions = if (no_messages || f.agent) && !f.me {
+            div().flex().items_center().justify_center().gap(px(6.)).py(px(4.)).child(icon("lock", 12., t.text3)).child(caption(
+                if f.agent {
+                    tr!("Agents don't get private messages.", "Agentes não recebem mensagens privadas.")
+                } else {
+                    tr!("This server has no private messages.", "Este servidor não tem mensagens privadas.")
+                },
+                t.text3,
+            ))
         } else if f.me {
             div().child(
                 icon_label_button("profile-edit", "edit", tr!("Edit your profile", "Editar seu perfil"), Kind::Standard, &t)

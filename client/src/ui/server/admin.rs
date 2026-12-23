@@ -1,10 +1,11 @@
 //! Server settings, for admins and the owner: the name, picture and door password, members and
-//! their roles, channels and groups, custom emoji, the soundboard. Laid out like the app's settings.
+//! their roles, channels and groups, custom emoji, the soundboard, agents. Laid out like the app's settings.
 //!
 //! The server decides who may do what (`server/src/index.js`); this only mirrors it. What only
 //! the owner may do is still shown to admins, locked with the reason, so they know it exists and
 //! whom to ask.
 
+use super::agents::Agents;
 use super::channel_actions::{arrangement, delete_channel, delete_group, edit_channel, new_channel, new_group, rename_group};
 use super::{account, emoji_picker, fire, stage};
 use crate::core::api::ApiError;
@@ -35,6 +36,7 @@ enum Section {
     Channels,
     Emoji,
     Soundboard,
+    Agents,
 }
 
 pub struct ServerAdmin {
@@ -54,6 +56,7 @@ pub struct ServerAdmin {
     shown_max_file: String,
     /// The upload quota and its use, once the server has said.
     storage: Option<Storage>,
+    agents: Entity<Agents>,
     _subs: Vec<Subscription>,
 }
 
@@ -144,6 +147,7 @@ impl ServerAdmin {
                 },
             )
         });
+        let agents = cx.new(|_| Agents::new(session.clone()));
         let admin = ServerAdmin {
             focus: cx.focus_handle(),
             session,
@@ -156,6 +160,7 @@ impl ServerAdmin {
             max_file,
             shown_max_file,
             storage: None,
+            agents,
             _subs: subs,
         };
         admin.refresh_storage(cx);
@@ -364,7 +369,7 @@ impl ServerAdmin {
         let text_channels = s.channels.iter().filter(|c| c.kind == ChannelKind::Text).count();
         let voice_channels = s.channels.len() - text_channels;
         let stats = [
-            (tr!("Members", "Membros"), s.users().len(), trf!("{} online", "{} online", s.online().len())),
+            (tr!("Members", "Membros"), s.people().all.len(), trf!("{} online", "{} online", s.online().len())),
             (tr!("In voice", "Na voz"), in_voice, tr!("right now", "agora").to_string()),
             (
                 tr!("Channels", "Canais"),
@@ -685,8 +690,8 @@ impl ServerAdmin {
                     ))
                     .child(caption(
                         tr!(
-                            "Only the owner renames the server, changes its password, removes admins, hands ownership over and deletes accounts.",
-                            "Só o dono renomeia o servidor, muda a senha dele, remove admins, transfere a propriedade e apaga contas."
+                            "Only the owner renames the server, changes its password, removes admins, hands ownership over, deletes accounts and lets agents in.",
+                            "Só o dono renomeia o servidor, muda a senha dele, remove admins, transfere a propriedade, apaga contas e libera agentes."
                         ),
                         t.text2,
                     ))
@@ -1160,9 +1165,9 @@ impl ServerAdmin {
 impl Render for ServerAdmin {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = current();
-        let (server_name, role) = {
+        let (server_name, role, has_agents) = {
             let s = self.session.read(cx);
-            (s.server_name().to_string(), s.me().role)
+            (s.server_name().to_string(), s.me().role, s.supports("agents"))
         };
         let nav =
             |id: &'static str, glyph: &'static str, text: &'static str, section: Section, this: &ServerAdmin, cx: &mut Context<Self>| {
@@ -1183,6 +1188,9 @@ impl Render for ServerAdmin {
                     )
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.section = section;
+                        if section == Section::Agents && s.session.read(cx).me().role == Role::Owner {
+                            s.agents.update(cx, |a, cx| a.refresh(cx));
+                        }
                         cx.notify();
                     }))
             };
@@ -1192,6 +1200,7 @@ impl Render for ServerAdmin {
             Section::Channels => tr!("Channels", "Canais"),
             Section::Emoji => tr!("Custom emoji", "Emojis personalizados"),
             Section::Soundboard => tr!("Soundboard", "Painel de sons"),
+            Section::Agents => tr!("Agents", "Agentes"),
         };
         let body_el = match self.section {
             Section::Overview => self.overview(&t, cx),
@@ -1199,6 +1208,10 @@ impl Render for ServerAdmin {
             Section::Channels => self.channels(&t, cx),
             Section::Emoji => self.emoji(&t, cx),
             Section::Soundboard => self.soundboard(&t, cx),
+            Section::Agents if role == Role::Owner => self.agents.clone().into_any_element(),
+            Section::Agents => {
+                lock_note(tr!("Only the owner can let agents in.", "Só o dono pode deixar agentes entrarem."), &t).into_any_element()
+            }
         };
         let max_h = (window.viewport_size().height * 0.86).min(px(640.));
         dialog_card(&t, 820.)
@@ -1232,6 +1245,7 @@ impl Render for ServerAdmin {
                     .child(nav("admin-nav-channels", "hash", tr!("Channels", "Canais"), Section::Channels, self, cx))
                     .child(nav("admin-nav-emoji", "smile", tr!("Emoji", "Emojis"), Section::Emoji, self, cx))
                     .child(nav("admin-nav-sounds", "music", tr!("Soundboard", "Painel de sons"), Section::Soundboard, self, cx))
+                    .when(has_agents, |d| d.child(nav("admin-nav-agents", "sparkles", tr!("Agents", "Agentes"), Section::Agents, self, cx)))
                     .child(div().flex_1())
                     .child(div().flex().flex_col().gap(px(6.)).px(px(10.)).pb(px(6.)).child(div().flex().child(role_chip(role, &t))).when(
                         role != Role::Owner,

@@ -57,6 +57,7 @@
  * @property {'owner'|'admin'|'member'} role
  * @property {string|null} avatarHash
  * @property {string|null} nameFx
+ * @property {boolean} agent         a program with a token, see agents.js
  * @property {number} createdAt
  */
 

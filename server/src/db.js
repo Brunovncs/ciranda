@@ -586,6 +586,35 @@ export const MIGRATIONS = [
       CREATE INDEX message_reactions_created ON message_reactions(created_at);
     `);
   },
+
+  /*
+   * v21 -- agents: tokens the owner gives to programs. See agents.js.
+   *
+   * The account behind an agent is an ordinary row in users, so that its
+   * messages have an author, marked so that nothing takes it for a person.
+   * Both tables go with that row.
+   */
+  (db) => {
+    db.exec(`
+      ALTER TABLE users ADD COLUMN is_agent INTEGER NOT NULL DEFAULT 0;
+      CREATE TABLE agents (
+        user_id      INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        token_hash   TEXT    NOT NULL UNIQUE,
+        scopes       TEXT    NOT NULL,
+        created_by   INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        created_at   INTEGER NOT NULL,
+        last_used_at INTEGER
+      );
+      CREATE TABLE agent_actions (
+        id      INTEGER PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES agents(user_id) ON DELETE CASCADE,
+        action  TEXT    NOT NULL,
+        about   TEXT    NOT NULL,
+        at      INTEGER NOT NULL
+      );
+      CREATE INDEX agent_actions_user ON agent_actions(user_id, id DESC);
+    `);
+  },
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

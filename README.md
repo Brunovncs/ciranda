@@ -50,6 +50,8 @@ recovery key brings your history to another computer.
   talk to a friend on another server without leaving your voice channel.
 - **Accounts and roles**: owner, admins and members, password-locked channels,
   and one settings page to run the server.
+- **Agents**: let an AI assistant add sounds or write in channels through an MCP
+  server, with a token that does only what the owner ticked and can be revoked.
 - **Global hotkeys** for mute, deafen and soundboard sounds, working while a game
   has focus.
 - **Playing now**: the game you have open shows beside your name ("Playing

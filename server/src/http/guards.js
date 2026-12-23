@@ -15,6 +15,8 @@ export function requireLogin(req, res, next) {
 
 export const requireRole = (...roles) => (req, res, next) => {
   if (!req.user) return refuse(res, LOGIN_REQUIRED);
+  // An agent has no role: it got here because AGENT_ROUTES lets it, scope and all.
+  if (req.agent) return next();
   if (!roles.includes(req.user.role)) return refuse(res, 'forbidden');
   return next();
 };

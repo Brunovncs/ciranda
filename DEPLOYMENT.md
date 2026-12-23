@@ -423,6 +423,8 @@ one step at a time, with the candidate pair that won.
 | `GET` | `/api/messages/:id/edits` | Every text a channel message has had, oldest first, the current one last; deleting the message deletes them |
 | `GET` | `/api/dm-messages/:id/edits` | The same for a private message, sealed as it was sent, to the two people in the conversation only |
 | `GET` | `/api/media/:hash?k=` | An upload by media key (`GET /api/media-key`), for browser and Android clients that cannot send headers. Outside the password gate: the key, issued behind it, stands in for it. Never a private conversation's file |
+| `GET`, `POST` | `/api/agents`, `/api/agents/:id/revoke` | The owner's list of agents: see it, add one (the reply has its token, once), revoke one |
+| `GET` | `/api/agent` | Who an agent's token belongs to and what it may do. Every other route an agent can use is in `AGENT_ROUTES` (`server/src/agents.js`) |
 | `GET` | `/api/server/logo` | The server's picture, behind the password gate but not a login; the same one as `/api/server/icon/:hash` |
 | `GET` | `/api/streams` | Who is live, viewer counts, watch URLs, ICE servers |
 | `POST` | `/api/music/resolve` | Cirandinha: the tracks a YouTube or Spotify link, or some words, name, to choose from. Queueing them is `music:add` over the socket |
@@ -430,6 +432,27 @@ one step at a time, with the candidate pair that won.
 | `POST` | `/api/session/heartbeat` | Hold a claim while setting up |
 | `POST` | `/api/session/release` | Give a username back at once |
 | `POST` | `/mediamtx/auth` | Called by MediaMTX for every publish and read |
+
+### Agents
+
+An agent is a program, such as an AI assistant, that the owner lets act on the
+server. It has a token instead of a password, made in the app under **Server
+settings > Agents** and shown once, and it may do only what was ticked there:
+manage the soundboard, read channel messages, send them. It writes under its own
+name, with a mark saying what it is. The owner sees the last things each one did
+and can revoke it at any time.
+
+`tools/agent` has what the agent's computer needs (Node 22 or later), as an MCP
+server for AI clients and as a command line for scripts:
+
+```bash
+npm --prefix tools/agent ci --omit=dev
+node tools/agent/ciranda.mjs connect home https://example.org:8444   # asks for the token
+claude mcp add --scope user ciranda -- node /path/to/ciranda/tools/agent/mcp.mjs
+```
+
+The tokens are kept as plain text in `~/.ciranda-agent/servers.json`. If that
+file leaks, revoke the agents in the app.
 
 ### Files an install touches
 
@@ -601,10 +624,11 @@ servers. With "Remember me" on, later launches go straight in.
 
 ```bash
 npm --prefix server test                       # reservation, accounts, channels, chat, soundpad
+npm --prefix tools/agent test                  # the agents' command line and MCP server (npm ci in both first)
 cargo test --manifest-path client/Cargo.toml   # protocol types, settings, markdown, emoji, audio, video
 ```
 
-CI (`.github/workflows/ci.yml`) runs both on every push and pull request: the
+CI (`.github/workflows/ci.yml`) runs them all on every push and pull request: the
 server's on Ubuntu, the client's on Windows.
 
 `cargo run --manifest-path client/Cargo.toml -- --smoke` opens the window, waits
@@ -665,6 +689,12 @@ guessing.
   times higher on the nickname alone, so nobody can keep the owner locked out
   from their own connection; and signing up or in is paced per address, since
   each attempt costs a scrypt.
+- **An agent's token opens a short list of routes and nothing else.** The list
+  (`AGENT_ROUTES`) is checked before the door and before any route, so a route
+  not on it is refused whatever it would allow by itself, and new ones start
+  closed. The token stands in for the door password on those routes only; it is
+  not a session, so the WebSocket refuses it. It is stored as sha256, only the
+  owner can make or revoke one, and each agent is rate-limited.
 - **The owner key is printed to stdout on first start, once.** Anyone who can
   read the log can claim ownership, so claim it immediately. It is not
   regenerated and not reprinted once an owner exists.
