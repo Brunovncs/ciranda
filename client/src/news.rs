@@ -10,6 +10,24 @@ use crate::core::update::is_newer;
 
 pub const NEWS: &[Entry] = &[
     Entry {
+        version: "4.10.0",
+        date: (2026, 12, 23),
+        notes: &[
+            new(
+                "Agents, in the server's settings: the owner can let a program, such as an AI assistant, add sounds and read or write in channels. Each one does only what was ticked, shows what it did last and can be revoked at any time.",
+                "Agentes, nas configurações do servidor: o dono pode deixar um programa, como um assistente de IA, adicionar sons e ler ou escrever nos canais. Cada um faz só o que foi marcado, mostra o que fez por último e pode ser revogado a qualquer momento.",
+            ),
+            new(
+                "Messages an agent writes carry a mark, so nobody takes it for a person.",
+                "As mensagens escritas por um agente têm um selo, para ninguém achar que é uma pessoa.",
+            ),
+            fixed(
+                "A malformed answer made on purpose by a server can no longer close Ciranda.",
+                "Uma resposta malformada de propósito por um servidor não consegue mais fechar o Ciranda.",
+            ),
+        ],
+    },
+    Entry {
         version: "4.9.2",
         date: (2026, 11, 29),
         notes: &[
