@@ -26,14 +26,14 @@ pub struct Preview {
 }
 
 impl Preview {
-    pub fn start<V: 'static>(&mut self, voice: Option<&Entity<Voice>>, device: &str, bg: Background, cx: &mut Context<V>) {
+    pub fn start<V: 'static>(&mut self, voice: Option<&Entity<Voice>>, device: &str, bg: Background, soften: u32, cx: &mut Context<V>) {
         if self.tile.is_some() {
             return;
         }
         let tile = match voice.and_then(|v| v.read(cx).shares.camera.as_ref().map(|c| c.tile.clone())) {
             Some(shared) => shared,
             None => {
-                let capture = Capture::start(device, bg);
+                let capture = Capture::start(device, bg, soften);
                 let tile = Tile::local(0, -1, TileKind::Camera, capture.preview.clone(), cx);
                 self.capture = Some(capture);
                 tile
@@ -57,6 +57,12 @@ impl Preview {
     pub fn set_background(&self, bg: Background) {
         if let Some(c) = &self.capture {
             c.set_background(bg);
+        }
+    }
+
+    pub fn set_soften(&self, amount: u32) {
+        if let Some(c) = &self.capture {
+            c.set_soften(amount);
         }
     }
 
@@ -255,6 +261,14 @@ fn add_picture<V: 'static>(cx: &mut Context<V>, then: impl FnOnce(&mut V, Backgr
     .detach();
 }
 
+/// How much of the camera's excess light to take out.
+pub fn soften_slider(amount: u32, t: &Theme, on_change: impl Fn(u32, &mut App) + 'static) -> Div {
+    let range = Range { lowest: Some(tr!("Off", "Desligado")), ..Range::new(0., 100., 5., "%") };
+    level_slider("camera-soften", tr!("Soften bright light", "Suavizar luz forte"), amount as f32, range, t, move |v, cx| {
+        on_change(v as u32, cx)
+    })
+}
+
 /// Turning the camera on: a look at yourself first, with the camera and background to use.
 pub struct CameraDialog {
     focus: FocusHandle,
@@ -262,6 +276,7 @@ pub struct CameraDialog {
     cameras: Option<Vec<camera::Device>>,
     device: String,
     background: Background,
+    soften: u32,
     preview: Preview,
     on_started: Rc<dyn Fn(&mut App)>,
 }
@@ -278,8 +293,9 @@ impl CameraDialog {
     pub fn open(voice: Entity<Voice>, window: &mut Window, cx: &mut App, on_started: impl Fn(&mut App) + 'static) {
         let view = cx.new(|cx| {
             let (device, background) = (prefs(cx).voice_camera_id.clone(), prefs(cx).camera_background.clone());
+            let soften = prefs(cx).camera_soften;
             let mut preview = Preview::default();
-            preview.start::<Self>(None, &device, background.clone(), cx);
+            preview.start::<Self>(None, &device, background.clone(), soften, cx);
             cx.spawn(async move |this, cx| {
                 let list = cx.background_executor().spawn(async move { camera::devices() }).await;
                 let _ = this.update(cx, |d: &mut Self, cx| {
@@ -294,7 +310,16 @@ impl CameraDialog {
                 });
             })
             .detach();
-            CameraDialog { focus: cx.focus_handle(), voice, cameras: None, device, background, preview, on_started: Rc::new(on_started) }
+            CameraDialog {
+                focus: cx.focus_handle(),
+                voice,
+                cameras: None,
+                device,
+                background,
+                soften,
+                preview,
+                on_started: Rc::new(on_started),
+            }
         });
         overlay::open_dialog(view, window, cx);
     }
@@ -306,7 +331,7 @@ impl CameraDialog {
         self.device = id;
         // The new capture waits for this one to let go of its device before opening its own.
         self.preview.stop(cx);
-        self.preview.start(None, &self.device, self.background.clone(), cx);
+        self.preview.start(None, &self.device, self.background.clone(), self.soften, cx);
         cx.notify();
     }
 
@@ -316,18 +341,25 @@ impl CameraDialog {
         cx.notify();
     }
 
+    fn set_soften(&mut self, amount: u32, cx: &mut Context<Self>) {
+        self.preview.set_soften(amount);
+        self.soften = amount;
+        cx.notify();
+    }
+
     fn turn_on(&mut self, cx: &mut Context<Self>) {
         if self.cameras.as_ref().is_some_and(|c| c.is_empty()) {
             return;
         }
-        let (device, bg) = (self.device.clone(), self.background.clone());
+        let (device, bg, soften) = (self.device.clone(), self.background.clone(), self.soften);
         set_prefs(cx, |p| {
             p.voice_camera_id = device.clone();
             p.camera_background = bg.clone();
+            p.camera_soften = soften;
         });
         // Hands the device over: the call's capture opens it once the preview's has closed it.
         self.preview.stop(cx);
-        self.voice.update(cx, |v, cx| v.start_camera(&device, bg, cx));
+        self.voice.update(cx, |v, cx| v.start_camera(&device, bg, soften, cx));
         (self.on_started)(cx);
         cx.emit(Dismiss);
     }
@@ -336,15 +368,16 @@ impl CameraDialog {
 impl Render for CameraDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = current();
-        // The rest of the dialog takes about 350 px (two rows of backgrounds); the picture gets
+        // The rest of the dialog takes about 410 px (two rows of backgrounds); the picture gets
         // what the window leaves, so the dialog never runs past it.
         let room = f32::from(window.viewport_size().height) / crate::theme::scale() - 48.;
-        let preview_h = (room - 350.).clamp(180., 380.);
+        let preview_h = (room - 410.).clamp(180., 380.);
         let cameras = self.cameras.clone().unwrap_or_default();
         let none = self.cameras.as_ref().is_some_and(|c| c.is_empty());
         let picked = cameras.iter().find(|d| d.id == self.device).or_else(|| cameras.first()).map(|d| d.id.clone()).unwrap_or_default();
         let options: Vec<(String, String)> = cameras.iter().map(|d| (d.id.clone(), d.name.clone())).collect();
         let width = 600.;
+        let me = cx.entity().downgrade();
         dialog_card(&t, width)
             .track_focus(&self.focus)
             .child(
@@ -377,7 +410,10 @@ impl Render for CameraDialog {
                         tr!("Background", "Fundo"),
                         backgrounds(&self.background, true, &t, cx, |d: &mut Self, bg, cx| d.set_background(bg, cx)),
                         &t,
-                    )),
+                    ))
+                    .child(soften_slider(self.soften, &t, move |v, cx| {
+                        let _ = me.update(cx, |d, cx| d.set_soften(v, cx));
+                    })),
             )
             .child(
                 div()

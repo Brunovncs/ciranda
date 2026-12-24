@@ -608,19 +608,25 @@ pub struct Composition {
     pub editing: AtomicBool,
     /// Every source it had has ended by itself (windows closed, a screen unplugged).
     gone: AtomicBool,
-    /// For a camera the composition has to open itself.
-    background: Background,
+    /// The background and light softening of a camera the composition has to open itself.
+    look: Mutex<(Background, u32)>,
 }
 
 impl Composition {
-    pub fn new(layout: Layout, background: Background) -> Arc<Composition> {
+    pub fn new(layout: Layout, background: Background, soften: u32) -> Arc<Composition> {
         Arc::new(Composition {
             layout: Mutex::new(layout),
             version: AtomicU64::new(1),
             editing: AtomicBool::new(false),
             gone: AtomicBool::new(false),
-            background,
+            look: Mutex::new((background, soften)),
         })
+    }
+
+    /// How its camera looks from the next time it opens one: once settings or the call, which had
+    /// it meanwhile, let go.
+    pub fn set_look(&self, f: impl FnOnce(&mut (Background, u32))) {
+        f(&mut self.look.lock());
     }
 
     pub fn layout(&self) -> MutexGuard<'_, Layout> {
@@ -752,7 +758,7 @@ impl CameraFeed {
         CameraFeed { device, tap: None, own: None, free_since: None, tries: 0, serial: 0, picture: None, at: None }
     }
 
-    fn follow(&mut self, background: &Background) {
+    fn follow(&mut self, comp: &Composition) {
         if self.tap.as_ref().is_some_and(|t| !t.ended.load(Ordering::Relaxed)) {
             return;
         }
@@ -767,7 +773,8 @@ impl CameraFeed {
             Err(false) => {
                 let since = *self.free_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= (CAMERA_FREE * 2u32.pow(self.tries.min(4))).min(Duration::from_secs(10)) {
-                    let own = Capture::lending(&self.device, background.clone());
+                    let (background, soften) = comp.look.lock().clone();
+                    let own = Capture::lending(&self.device, background, soften);
                     (self.tap, self.own, self.free_since) = (Some(own.tap.clone()), Some(own), None);
                 }
             }
@@ -776,7 +783,7 @@ impl CameraFeed {
 
     /// Scales the newest frame to where the camera is now, when either changed; true if it did.
     fn pull(&mut self, l: &Layer, comp: &Composition, canvas: (u32, u32)) -> bool {
-        self.follow(&comp.background);
+        self.follow(comp);
         let Some(tap) = self.tap.clone() else { return false };
         let serial = tap.serial();
         let at = l.size.and_then(|s| if l.placed { placement(l.rect, l.crop, s, canvas) } else { None });
@@ -895,7 +902,7 @@ pub(super) fn run(
     stop: &AtomicBool,
     hardware: &dyn Fn() -> bool,
 ) -> Option<ScreenChoice> {
-    let fallback = || Composition::new(Layout::new((1920, 1080)), Background::None);
+    let fallback = || Composition::new(Layout::new((1920, 1080)), Background::None, 0);
     let mut comp = choice.composition.clone().unwrap_or_else(fallback);
     let fps = Arc::new(AtomicU32::new(choice.fps));
     let mut feeds: HashMap<u64, Feeding> = HashMap::new();
@@ -1221,7 +1228,7 @@ mod tests {
         let mut layout = Layout::new((1280, 720));
         layout.add(Source::Window(0xdead_beef), "gone".into(), String::new());
         layout.add(Source::Screen(first.id), first.title.clone(), String::new());
-        let comp = Composition::new(layout, Background::None);
+        let comp = Composition::new(layout, Background::None, 0);
         let source = ScreenSource { id: 0, kind: SourceKind::Composite, title: "c".into(), size: Some((1280, 720)) };
         let choice = ScreenChoice {
             source,
@@ -1272,7 +1279,7 @@ mod tests {
         };
         let mut layout = Layout::new((1280, 720));
         layout.add(Source::Camera(cam.id.clone()), cam.name.clone(), String::new());
-        let comp = Composition::new(layout, Background::None);
+        let comp = Composition::new(layout, Background::None, 0);
         let source = ScreenSource { id: 0, kind: SourceKind::Composite, title: "c".into(), size: Some((1280, 720)) };
         let choice = ScreenChoice {
             source,
@@ -1296,7 +1303,7 @@ mod tests {
             s.spawn(|| run(choice, &mut || None, &video, &preview, &stop, &|| false));
             wait_for("the composition opens the camera", &|| comp.layout().layers[0].placed);
             // The call's camera asks for the device: the composition lets go and reads its frames.
-            let call = Capture::start(&cam.id, Background::None);
+            let call = Capture::start(&cam.id, Background::None, 0);
             let before = call.tap.serial();
             wait_for("the call's camera gets the device", &|| call.tap.serial() > before + 10);
             assert!(camera::borrow(&cam.id).is_ok_and(|t| Arc::ptr_eq(&t, &call.tap)));

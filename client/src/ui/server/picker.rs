@@ -327,7 +327,7 @@ impl Picker {
                 None => layout.add(s.clone(), name, app),
             };
         }
-        (Composition::new(layout, prefs(cx).camera_background.clone()), largest)
+        (Composition::new(layout, prefs(cx).camera_background.clone(), prefs(cx).camera_soften), largest)
     }
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {

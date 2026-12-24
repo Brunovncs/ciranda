@@ -16,6 +16,7 @@ pub mod replay;
 pub mod rtc;
 pub mod screen;
 pub mod share;
+pub mod soften;
 pub mod video;
 pub mod voice;
 pub mod worker;

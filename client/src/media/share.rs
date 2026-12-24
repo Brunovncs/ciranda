@@ -92,11 +92,14 @@ impl Voice {
         }
     }
 
-    pub fn start_camera(&mut self, device: &str, background: Background, cx: &mut Context<Self>) {
+    pub fn start_camera(&mut self, device: &str, background: Background, soften: u32, cx: &mut Context<Self>) {
         if self.camera_on() {
             return;
         }
-        let capture = Capture::start(device, background);
+        if let Some(comp) = self.composition() {
+            comp.set_look(|look| *look = (background.clone(), soften));
+        }
+        let capture = Capture::start(device, background, soften);
         let me = self.session().read(cx).me().id;
         let tile = Tile::local(me, self.mid().unwrap_or(-1), TileKind::Camera, capture.preview.clone(), cx);
         self.tiles.insert(0, tile.clone());
@@ -106,8 +109,20 @@ impl Voice {
     }
 
     pub fn set_camera_background(&mut self, bg: Background) {
+        if let Some(comp) = self.composition() {
+            comp.set_look(|look| look.0 = bg.clone());
+        }
         if let Some(c) = &self.shares.camera {
             c.capture.set_background(bg);
+        }
+    }
+
+    pub fn set_camera_soften(&mut self, amount: u32) {
+        if let Some(comp) = self.composition() {
+            comp.set_look(|look| look.1 = amount);
+        }
+        if let Some(c) = &self.shares.camera {
+            c.capture.set_soften(amount);
         }
     }
 

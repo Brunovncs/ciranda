@@ -83,6 +83,8 @@ pub struct Settings {
     /// The microphone evened out to one speaking level, as Discord does by default.
     pub auto_gain: bool,
     pub camera_background: Background,
+    /// How much of a camera's excess light is taken out, 0 (none) to 100 (`media::soften`).
+    pub camera_soften: u32,
     pub custom_backgrounds: Vec<String>,
     pub language: Language,
     /// Closing the window leaves Ciranda running in the notification area.
@@ -967,6 +969,7 @@ impl Default for Settings {
             echo_cancellation: true,
             auto_gain: true,
             camera_background: Background::None,
+            camera_soften: 0,
             custom_backgrounds: Vec::new(),
             language: Language::System,
             close_to_tray: true,
@@ -1135,6 +1138,7 @@ impl Store {
         let (mut values, unread) = read_leniently(&opened);
         values.ui_scale = values.ui_scale.clamp(70, 180);
         values.sound_volume = values.sound_volume.min(200);
+        values.camera_soften = values.camera_soften.min(100);
         if values.framerate == 0 {
             values.framerate = 30;
         }

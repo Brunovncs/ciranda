@@ -43,7 +43,8 @@ recovery key brings your history to another computer.
   you are heard.
 - **Camera backgrounds**: blur, six bundled pictures or one of your own. The
   person is cut out on your computer by a small segmentation model; only the
-  finished picture is sent.
+  finished picture is sent. A slider softens the light of a camera that comes
+  out washed out.
 - **Text channels** with Markdown, replies, edit history, attachments,
   screenshots, reactions, custom emoji, mentions, pins and search.
 - **Private messages and calls**, from every server you are on, in one place:

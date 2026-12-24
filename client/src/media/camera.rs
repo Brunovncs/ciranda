@@ -1,10 +1,11 @@
 //! Your camera: frames from the device, centre-cropped and scaled to the size sent in I420 (by
-//! libyuv, in one pass where it can), the background replaced if you asked for it (the one step
-//! that works in RGBA), then into a WebRTC video source and into your own preview, which the GPU
-//! draws mirrored.
+//! libyuv, in one pass where it can), its excess light softened and the background replaced if you
+//! asked for it (the steps that work in RGBA), then into a WebRTC video source and into your own
+//! preview, which the GPU draws mirrored.
 
 use super::background::{Backdrop, Compositor, MaskScratch, Segmenter};
 use super::pace::PreviewTick;
+use super::soften::Softener;
 use super::video::{self, FrameSlot};
 use super::worker::Worker;
 use super::yuv::{self, Packed};
@@ -20,7 +21,7 @@ use nokhwa::pixel_format::RgbFormat;
 use nokhwa::utils::{ApiBackend, CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType};
 use parking_lot::Mutex;
 use std::cmp::Reverse;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -99,6 +100,31 @@ fn picture(bg: &Background, w: u32, h: u32) -> Option<Vec<u8>> {
     Some(img.into_raw())
 }
 
+/// The picture of a background, kept while it is the one in use; None for one that can't be read.
+type Picture = Option<(Arc<Background>, Option<Vec<u8>>)>;
+
+/// How strongly to blur the room behind a picture that can't be read.
+const LOST_PICTURE_BLUR: u32 = 20;
+
+/// What goes behind you for `bg`. A picture of yours that was moved or deleted becomes a blur: the
+/// room must not show because a file is gone. It is read again only once you pick it again.
+fn backdrop<'a>(bg: &Arc<Background>, kept: &'a mut Picture) -> Backdrop<'a> {
+    if let Background::Blur { strength } = **bg {
+        return Backdrop::Blur(strength.clamp(2, 30));
+    }
+    if kept.as_ref().is_none_or(|(of, pic)| **of != **bg || (pic.is_none() && !Arc::ptr_eq(of, bg))) {
+        let pic = picture(bg, WIDTH, HEIGHT);
+        if pic.is_none() {
+            log::warn!("camera: the background picture can't be read; blurring instead");
+        }
+        *kept = Some((bg.clone(), pic));
+    }
+    match kept {
+        Some((_, Some(pic))) => Backdrop::Image(pic),
+        _ => Backdrop::Blur(LOST_PICTURE_BLUR),
+    }
+}
+
 /// The newest frame a camera sent, for a composition that shows the camera too: Media Foundation
 /// opens a device once, so a composition reads the frames of whichever capture has it.
 #[derive(Default)]
@@ -161,28 +187,30 @@ pub struct Capture {
     pub preview: Arc<FrameSlot>,
     /// Shared rather than copied: the capture looks at it every frame.
     background: Arc<Mutex<Arc<Background>>>,
+    soften: Arc<AtomicU32>,
     pub error: Arc<Mutex<Option<String>>>,
     pub tap: Arc<Tap>,
 }
 
 impl Capture {
     /// Opens the camera (by id, or the first one) and starts sending frames.
-    pub fn start(device: &str, background: Background) -> Capture {
-        Capture::open_with(device, background, false)
+    pub fn start(device: &str, background: Background, soften: u32) -> Capture {
+        Capture::open_with(device, background, soften, false)
     }
 
     /// The camera for a composition alone: given up to the call's camera or a preview that asks
     /// for it, whose frames the composition then reads instead.
-    pub fn lending(device: &str, background: Background) -> Capture {
-        Capture::open_with(device, background, true)
+    pub fn lending(device: &str, background: Background, soften: u32) -> Capture {
+        Capture::open_with(device, background, soften, true)
     }
 
-    fn open_with(device: &str, background: Background, lends: bool) -> Capture {
+    fn open_with(device: &str, background: Background, soften: u32, lends: bool) -> Capture {
         // The source keeps itself alive with a task on the network runtime.
         let _rt = crate::core::runtime().enter();
         let source = NativeVideoSource::new(VideoResolution { width: WIDTH, height: HEIGHT }, false);
         let preview = Arc::new(FrameSlot::default());
         let background = Arc::new(Mutex::new(Arc::new(background)));
+        let soften = Arc::new(AtomicU32::new(soften));
         let error = Arc::new(Mutex::new(None));
         let tap = Arc::new(Tap::default());
         let give_up = Arc::new(AtomicBool::new(false));
@@ -195,13 +223,13 @@ impl Capture {
             }
             *holder = Some(Holder { device: device.to_string(), tap: tap.clone(), lends, give_up: give_up.clone() });
         }
-        let (src, prev, bg, err, device, tp) =
-            (source.clone(), preview.clone(), background.clone(), error.clone(), device.to_string(), tap.clone());
+        let (src, prev, bg, soft, err, device, tp) =
+            (source.clone(), preview.clone(), background.clone(), soften.clone(), error.clone(), device.to_string(), tap.clone());
         let worker = Worker::spawn("ciranda-camera", move |stop| {
             // A panic in here would otherwise leave the camera "in use" by a capture that is
             // gone, with nothing said: it ends the capture like any other failure.
             let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run(&device, src, prev, stop, bg, &tp, lends.then_some(&give_up))
+                run(&device, src, prev, stop, bg, &soft, &tp, lends.then_some(&give_up))
             }))
             .unwrap_or_else(|_| Err(anyhow::anyhow!(tr!("The camera stopped unexpectedly.", "A câmera parou de repente."))));
             let_go(&tp, &err, out);
@@ -210,11 +238,15 @@ impl Capture {
             log::error!("no thread for the camera: {e}");
             let_go(&tap, &error, Err(anyhow::anyhow!(tr!("The camera could not start.", "A câmera não conseguiu iniciar."))));
         }
-        Capture { worker: worker.ok(), source, preview, background, error, tap }
+        Capture { worker: worker.ok(), source, preview, background, soften, error, tap }
     }
 
     pub fn set_background(&self, bg: Background) {
         *self.background.lock() = Arc::new(bg);
+    }
+
+    pub fn set_soften(&self, amount: u32) {
+        self.soften.store(amount, Ordering::Relaxed);
     }
 
     pub fn stop(&self) {
@@ -526,7 +558,7 @@ struct Meter {
     stages: [(Duration, u32); STAGES.len()],
 }
 
-const STAGES: [&str; 5] = ["decode", "segment", "composite", "convert", "preview"];
+const STAGES: [&str; 6] = ["decode", "segment", "composite", "convert", "preview", "soften"];
 
 impl Meter {
     fn new() -> Meter {
@@ -661,12 +693,14 @@ impl Drop for Reader {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     device: &str,
     source: NativeVideoSource,
     preview: Arc<FrameSlot>,
     stop: &AtomicBool,
     background: Arc<Mutex<Arc<Background>>>,
+    soften: &AtomicU32,
     tap: &Arc<Tap>,
     give_up: Option<&Arc<AtomicBool>>,
 ) -> anyhow::Result<()> {
@@ -702,8 +736,9 @@ fn run(
     let mut compositor = Compositor::new();
     let mut masker: Option<Masker> = None;
     let mut offered = Instant::now() - MASK_EVERY;
-    let mut picture_for: Option<(Arc<Background>, Vec<u8>)> = None;
-    // Only filled while a background is replaced.
+    let mut kept: Picture = None;
+    let mut softener = Softener::new();
+    // Only filled while the light is softened or a background replaced.
     let mut rgba = Vec::new();
     let mut frames = video::Scratch::default();
     let mut previews = PreviewTick::new(Duration::ZERO);
@@ -740,9 +775,18 @@ fn run(
 
         let bg = background.lock().clone();
         let seg = segmenter().filter(|_| !matches!(*bg, Background::None));
-        if let Some(seg) = seg {
-            // The model and the blend work in RGBA; the frame goes there and back only now.
+        let softening = softener.set(soften.load(Ordering::Relaxed));
+        // These steps work in RGBA; the frame goes there and back once, and only for them.
+        let in_rgba = softening || seg.is_some();
+        if in_rgba {
             meter.time(3, || i420_to_rgba(&i420, &mut rgba));
+        } else if !rgba.is_empty() {
+            rgba = Vec::new();
+        }
+        if softening {
+            meter.time(5, || softener.apply(&mut rgba));
+        }
+        if let Some(seg) = seg {
             let (mw, mh) = seg.input_size();
             if !compositor.has_mask() {
                 // The first frame waits for its mask, so the room never shows unreplaced.
@@ -765,25 +809,16 @@ fn run(
                     offered = Instant::now();
                 }
             }
-            let backdrop = match &*bg {
-                Background::Blur { strength } => Some(Backdrop::Blur((*strength).clamp(2, 30))),
-                other => {
-                    if picture_for.as_ref().is_none_or(|p| *p.0 != *other) {
-                        picture_for = picture(other, WIDTH, HEIGHT).map(|p| (bg.clone(), p));
-                    }
-                    picture_for.as_ref().map(|p| Backdrop::Image(&p.1))
-                }
-            };
-            if let Some(b) = backdrop {
-                meter.time(2, || compositor.apply(&mut rgba, WIDTH as usize, HEIGHT as usize, &b));
-                // Not sent yet, so it is still this loop's to write.
-                meter.time(3, || rgba_into(&rgba, &mut i420));
-            }
+            let behind = backdrop(&bg, &mut kept);
+            meter.time(2, || compositor.apply(&mut rgba, WIDTH as usize, HEIGHT as usize, &behind));
         } else if compositor.has_mask() {
             // A mask kept from before would show the wrong outline when a background comes back.
             compositor = Compositor::new();
             masker = None;
-            rgba = Vec::new();
+        }
+        if in_rgba {
+            // Not sent yet, so it is still this loop's to write.
+            meter.time(3, || rgba_into(&rgba, &mut i420));
         }
 
         let mut vf = VideoFrame::new(VideoRotation::VideoRotation0, i420);
@@ -985,6 +1020,25 @@ mod tests {
         let (y, stride) = frame.plane(0);
         let at = |x: usize| y[stride * 10 + x];
         assert!(at(10) > 225 && at(WIDTH as usize - 10) < 30, "{} {}", at(10), at(WIDTH as usize - 10));
+    }
+
+    #[test]
+    fn a_picture_that_is_gone_blurs_the_room_until_picked_again() {
+        let path = std::env::temp_dir().join(format!("ciranda-lost-picture-{}.png", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let bg = Arc::new(Background::Image { path: path.to_string_lossy().to_string() });
+        let mut kept = None;
+        assert!(matches!(backdrop(&bg, &mut kept), Backdrop::Blur(LOST_PICTURE_BLUR)));
+        image::RgbaImage::from_pixel(32, 18, image::Rgba([10, 20, 30, 255])).save(&path).unwrap();
+        // Not looked for on every frame...
+        assert!(matches!(backdrop(&bg, &mut kept), Backdrop::Blur(LOST_PICTURE_BLUR)));
+        // ...but a new pick of the same file is.
+        let again = Arc::new((*bg).clone());
+        assert!(matches!(backdrop(&again, &mut kept), Backdrop::Image(p) if p.len() == (WIDTH * HEIGHT * 4) as usize));
+        // Read once, it stays though the file goes.
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(backdrop(&bg, &mut kept), Backdrop::Image(_)));
+        assert!(matches!(backdrop(&Arc::new(Background::Blur { strength: 99 }), &mut kept), Backdrop::Blur(30)));
     }
 
     #[test]

@@ -347,7 +347,8 @@ impl Settings {
 
     fn start_preview(&mut self, cx: &mut Context<Self>) {
         let (device, bg) = (prefs(cx).voice_camera_id.clone(), prefs(cx).camera_background.clone());
-        self.preview.start(self.voice.as_ref(), &device, bg, cx);
+        let soften = prefs(cx).camera_soften;
+        self.preview.start(self.voice.as_ref(), &device, bg, soften, cx);
     }
 
     fn stop_preview(&mut self, cx: &mut Context<Self>) {
@@ -364,20 +365,30 @@ impl Settings {
         cx.notify();
     }
 
+    fn set_soften(&mut self, amount: u32, cx: &mut Context<Self>) {
+        self.preview.set_soften(amount);
+        if let Some(v) = &self.voice {
+            v.update(cx, |v, _| v.set_camera_soften(amount));
+        }
+        set_prefs(cx, |p| p.camera_soften = amount);
+        cx.notify();
+    }
+
     fn set_camera(&mut self, id: String, cx: &mut Context<Self>) {
         set_prefs(cx, |p| p.voice_camera_id = id);
         self.stop_preview(cx);
-        self.start_preview(cx);
-        // A camera already in the call moves over too.
+        // A camera already in the call moves over first, for the preview to show its new tile.
         if let Some(v) = self.voice.clone()
             && v.read(cx).camera_on()
         {
             let (device, bg) = (prefs(cx).voice_camera_id.clone(), prefs(cx).camera_background.clone());
+            let soften = prefs(cx).camera_soften;
             v.update(cx, |v, cx| {
                 v.stop_camera(cx);
-                v.start_camera(&device, bg, cx);
+                v.start_camera(&device, bg, soften, cx);
             });
         }
+        self.start_preview(cx);
     }
 
     fn run_test(&mut self, cx: &mut Context<Self>) {
@@ -608,10 +619,12 @@ impl Settings {
         // A saved camera that is gone falls back to the first, as the capture does.
         let picked = self.cameras.iter().find(|d| d.id == p.voice_camera_id).or(self.cameras.first()).map(|d| d.id.clone());
         let current_bg = p.camera_background.clone();
+        let soften = p.camera_soften;
         let cams: Vec<(String, String)> = self.cameras.iter().map(|d| (d.id.clone(), d.name.clone())).collect();
         let grid = crate::ui::camera::backgrounds(&current_bg, false, t, cx, |s: &mut Settings, bg, cx| s.set_background(bg, cx));
         let blur = if let Background::Blur { strength } = current_bg { Some(strength) } else { None };
         let me = cx.entity().downgrade();
+        let me2 = me.clone();
         div()
             .flex()
             .flex_col()
@@ -630,6 +643,16 @@ impl Settings {
                     |s: &mut Settings, id, cx| s.set_camera(id, cx),
                 ),
                 t,
+            ))
+            .child(crate::ui::camera::soften_slider(soften, t, move |v, cx| {
+                let _ = me2.update(cx, |s, cx| s.set_soften(v, cx));
+            }))
+            .child(caption(
+                tr!(
+                    "For a camera that comes out washed out, with too much light and contrast.",
+                    "Para uma câmera que sai estourada, com luz e contraste demais."
+                ),
+                t.text3,
             ))
             .child(group(tr!("Background", "Fundo"), grid, t))
             .when_some(blur, |d, strength| {
