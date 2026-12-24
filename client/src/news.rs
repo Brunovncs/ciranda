@@ -10,6 +10,28 @@ use crate::core::update::is_newer;
 
 pub const NEWS: &[Entry] = &[
     Entry {
+        version: "4.11.0",
+        date: (2026, 12, 24),
+        notes: &[
+            new(
+                "Soften bright light, in the camera settings and when you turn the camera on: brings back the colours of a camera that comes out washed out, with too much light and contrast.",
+                "Suavizar luz forte, nas configurações de câmera e ao ligar a câmera: devolve as cores de uma câmera que sai estourada, com luz e contraste demais.",
+            ),
+            fixed(
+                "If the picture you use as a camera background is moved or deleted, the room behind you is blurred instead of showing.",
+                "Se a imagem que você usa de fundo da câmera for movida ou apagada, o ambiente atrás de você fica desfocado em vez de aparecer.",
+            ),
+            fixed(
+                "A background picked in settings while you share a composition with your camera stays on after settings close.",
+                "Um fundo escolhido nas configurações enquanto você compartilha uma composição com a sua câmera continua valendo depois que elas fecham.",
+            ),
+            fixed(
+                "Switching cameras in the settings during a call shows the new camera in the preview.",
+                "Trocar de câmera nas configurações durante uma chamada mostra a câmera nova na prévia.",
+            ),
+        ],
+    },
+    Entry {
         version: "4.10.0",
         date: (2026, 12, 23),
         notes: &[
